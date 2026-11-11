@@ -30,7 +30,7 @@ from pathlib import Path
 V3 = "https://api.nexusmods.com/v3"
 V1 = "https://api.nexusmods.com/v1"
 GAME = "skyrimspecialedition"
-MOD = "MOD_ID_HERE"
+MOD = "198793"
 FILE_NAME = "Nexus API Tool"
 UA = "wham-nexus-api-tool-release/1.0"
 SKIP_SECTIONS = ("upgrading", "verification")

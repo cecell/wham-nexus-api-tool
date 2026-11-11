@@ -1,5 +1,5 @@
 # nexus-api-tool
-A tool to help our friends help us!
+A tool for the modding community to work with Nexus Mods pages through the Nexus Mods API.
 
 A small Windows command-line program that reads a Nexus Mods page and prints it as JSON (UTF-8). Made to be easy for
 scripts and AI agents to call. It only reads; the one thing it writes is the file you ask `dl-file` to download.
