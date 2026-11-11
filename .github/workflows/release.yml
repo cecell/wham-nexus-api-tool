@@ -1,16 +1,17 @@
-# Build to GitHub release in one run.
+# Build to Nexus in one run.
 #
-#   git tag v0.2.0 && git push origin v0.2.0   build, test, package, hash, scan, publish the GitHub release
+#   git tag v0.4.0 && git push origin v0.4.0   build, test, package, hash, scan, publish the GitHub
+#                                              release, upload to Nexus Mods (tools/nexus_release.py)
 #   Actions > Release > Run workflow           the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. A retry
-# skips what already exists.
+# skips what already exists. The release notes' first line and "## " sections become the Nexus changelog.
 #
 # The files released are the ones this run built and hashed, unchanged. A VirusTotal detection doesn't
 # stop the release, because unsigned exes draw machine-learning false positives; the results go in the
 # release notes and the run summary.
 #
-# Secret: VIRUSTOTAL_API_KEY.
+# Secrets: NEXUS_API_KEY, VIRUSTOTAL_API_KEY.
 
 name: Release
 
@@ -160,6 +161,9 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       GH_TOKEN: ${{ github.token }}
+      NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
+      # Only a tag publishes. A manual run stops at the dry run below.
+      PUBLISH: ${{ github.ref_type == 'tag' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -178,3 +182,9 @@ jobs:
           else
             gh release create "v$VERSION" --verify-tag --title "Nexus API Tool $VERSION" --notes-file dist-notes.md --latest dist/*
           fi
+
+      - name: Upload to Nexus Mods
+        run: |
+          args=(--tag "v$VERSION" --zip "dist/nexus-api-tool-$VERSION.zip" --notes dist-notes.md)
+          if [ "$PUBLISH" != "true" ]; then args+=(--dry-run); fi
+          python3 tools/nexus_release.py "${args[@]}"
