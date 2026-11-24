@@ -552,7 +552,7 @@ struct StateLock {
             if (h != INVALID_HANDLE_VALUE) return;
             Sleep(100);
         }
-        fail("another copy of nexus-api-tool has held " + p.u8string() + " for over two minutes. If none is running, delete that file.");
+        fail("another copy of nexus-api-tool has held " + p.u8string() + " for over two minutes. Check for a copy that hangs.");
     }
     ~StateLock() {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -583,7 +583,11 @@ void save_state(const json& s) {
     if (ok) MoveFileExW(tmp.c_str(), state_path().c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
-// Keeps the log to the last 8 days once it passes 8 MB.
+constexpr long long kUsagePruneBytes = 8LL * 1024 * 1024, kUsageKeepBytes = 4LL * 1024 * 1024;
+
+// Once the log passes 8 MB: keeps the last 8 days, and at most the newest 4 MB of them, so the next prune is 4 MB of
+// requests away (before, 8 days of a busy log stayed over 8 MB and every request rewrote the whole file).
+// The caller holds the StateLock, so no other copy appends between the read and the rename.
 void prune_usage() {
     try {
         std::string text = read_file(usage_path()), kept;
@@ -597,6 +601,10 @@ void prune_usage() {
             if (j.is_object() && j.value("t", 0LL) >= cutoff) kept += line + "\n";
             start = end + 1;
         }
+        if (static_cast<long long>(kept.size()) > kUsageKeepBytes) {
+            size_t from = kept.find('\n', kept.size() - static_cast<size_t>(kUsageKeepBytes));
+            kept.erase(0, from == std::string::npos ? kept.size() : from + 1);
+        }
         fs::path tmp = usage_path();
         tmp += L".tmp";
         FILE* f = _wfopen(tmp.c_str(), L"wb");
@@ -608,6 +616,7 @@ void prune_usage() {
     }
 }
 
+// The caller holds the StateLock.
 void log_usage(const json& entry) {
     std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
     HANDLE h = CreateFileW(usage_path().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -618,7 +627,7 @@ void log_usage(const json& entry) {
     LARGE_INTEGER size{};
     GetFileSizeEx(h, &size);
     CloseHandle(h);
-    if (size.QuadPart > 8LL * 1024 * 1024) prune_usage();
+    if (size.QuadPart > kUsagePruneBytes) prune_usage();
 }
 
 long long header_number(const Http& r, const char* name) {
@@ -685,20 +694,27 @@ Http api_send(Api api, const std::string& method, const std::string& url, const 
     Kind kind = kind_of(api, method, url);
     bool counted = api == Api::V1 || api == Api::V3;
     if (api != Api::Storage) {
-        StateLock lock;
-        json state = load_state();
-        if (counted && state.contains("limits") && state["limits"].contains(api_name(api))) {
-            const json& l = state["limits"][api_name(api)];
+        // The lock is held only to reserve this request's slot (last + gap), not while waiting for it, so other copies
+        // aren't kept waiting on the lock (they gave up after two minutes) and long --interval values aren't cut short.
+        long long wait = 0;
+        {
+            StateLock lock;
+            json state = load_state();
+            if (counted && state.contains("limits") && state["limits"].contains(api_name(api))) {
+                const json& l = state["limits"][api_name(api)];
+                long long now = now_ms();
+                if ((l.value("hourly_remaining", 1LL) <= 0 && l.value("hourly_reset", 0LL) > now) ||
+                    (l.value("daily_remaining", 1LL) <= 0 && l.value("daily_reset", 0LL) > now))
+                    throw nexus_limit(api, l);
+            }
+            long long last = state.contains("last") ? state["last"].value(kind_name(kind), 0LL) : 0LL;
             long long now = now_ms();
-            if ((l.value("hourly_remaining", 1LL) <= 0 && l.value("hourly_reset", 0LL) > now) ||
-                (l.value("daily_remaining", 1LL) <= 0 && l.value("daily_reset", 0LL) > now))
-                throw nexus_limit(api, l);
+            long long slot = std::max(now, last + gap_ms(kind));
+            wait = slot - now;
+            state["last"][kind_name(kind)] = slot;
+            save_state(state);
         }
-        long long last = state.contains("last") ? state["last"].value(kind_name(kind), 0LL) : 0LL;
-        long long wait = last + gap_ms(kind) - now_ms();
-        if (wait > 0) Sleep(static_cast<DWORD>(std::min(wait, 600000LL)));
-        state["last"][kind_name(kind)] = now_ms();
-        save_state(state);
+        if (wait > 0) Sleep(static_cast<DWORD>(wait));
     }
 
     long long started = now_ms();
@@ -714,13 +730,15 @@ Http api_send(Api api, const std::string& method, const std::string& url, const 
     std::string by = throttled ? (from_cloudflare(r) ? "Cloudflare" : "Nexus Mods") : "";
     if (!limits.is_null()) entry["limits"] = limits;
     if (throttled) entry["rate_limited_by"] = by;
-    log_usage(entry);
-    if (!limits.is_null() || throttled) {
+    {
         StateLock lock;
-        json state = load_state();
-        if (!limits.is_null()) state["limits"][api_name(api)] = limits;
-        if (throttled && by == "Cloudflare") state["cloudflare_limited"] = {{"at", started}, {"kind", kind_name(kind)}};
-        save_state(state);
+        log_usage(entry);
+        if (!limits.is_null() || throttled) {
+            json state = load_state();
+            if (!limits.is_null()) state["limits"][api_name(api)] = limits;
+            if (throttled && by == "Cloudflare") state["cloudflare_limited"] = {{"at", started}, {"kind", kind_name(kind)}};
+            save_state(state);
+        }
     }
 
     if (throttled) {

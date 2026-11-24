@@ -28,7 +28,7 @@ set(TEST_WORK ${CMAKE_CURRENT_BINARY_DIR}/test_work)
 # <empty> in ARGS or PRE is an empty argument. A test's data folder is ${TEST_DATA}/<name> unless DATA names another.
 function(nat_test name)
     cmake_parse_arguments(PARSE_ARGV 1 T "KEEP_DATA;OUT_EMPTY" "EXIT;OUT;ERR;NOT_OUT;NOT_ERR;REPLAY;DATA"
-                          "ARGS;PRE;COPY;FILE_MATCH;FILE_NOT_MATCH;FILE_ABSENT")
+                          "ARGS;PRE;COPY;FILE_MATCH;FILE_NOT_MATCH;FILE_SMALLER;FILE_ABSENT")
     if(NOT DEFINED T_EXIT)
         set(T_EXIT 0)
     endif()
@@ -45,7 +45,7 @@ function(nat_test name)
             list(APPEND defs "-D${k}=${T_${k}}")
         endif()
     endforeach()
-    foreach(k PRE COPY FILE_MATCH FILE_NOT_MATCH FILE_ABSENT)
+    foreach(k PRE COPY FILE_MATCH FILE_NOT_MATCH FILE_SMALLER FILE_ABSENT)
         if(DEFINED T_${k})
             string(JOIN "^^" v ${T_${k}})
             list(APPEND defs "-D${k}=${v}")
@@ -221,3 +221,12 @@ nat_test(desc_build_preamble_id EXIT 1 ERR "reserved" COPY "${TESTS}/desc_root=>
 nat_test(list_bad_line_continues EXIT 1 REPLAY ${TESTS}/replay/desc.json ARGS desc --list ${TESTS}/fixtures/list_with_bad_lines.txt --interval 0
          OUT "\"line\":2,[^\n]*\"ok\":false[^\n]*mod id must be a number.*\"line\":3,[^\n]*\"ok\":true[^\n]*Replayed Mod.*\"line\":4,[^\n]*\"ok\":false.*\"line\":5,[^\n]*\"ok\":false"
          ERR "3 of 4 items failed")
+
+# B1/M14: once the usage log passes 8 MB it is pruned (under the lock) to at most 4 MB, so it isn't rewritten on every
+# request when 8 days of entries are over 8 MB. The newest entry is kept.
+add_test(NAME usage_prune_setup COMMAND ${CMAKE_COMMAND} -DOUT_DIR=${TEST_DATA}/usage_prune -P ${TESTS}/make_big_log.cmake)
+set_tests_properties(usage_prune_setup PROPERTIES FIXTURES_SETUP big_log)
+nat_test(usage_prune KEEP_DATA OUT "Replayed Mod" REPLAY ${TESTS}/replay/desc.json ARGS desc 266 --interval 0
+         FILE_SMALLER "${TEST_DATA}/usage_prune/nexus-api-tool-usage.jsonl=>4200000"
+         FILE_MATCH "${TEST_DATA}/usage_prune/nexus-api-tool-usage.jsonl=>\"command\":\"desc\"")
+set_tests_properties(usage_prune PROPERTIES FIXTURES_REQUIRED big_log)

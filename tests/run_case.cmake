@@ -1,7 +1,7 @@
 # Runs nexus-api-tool once and checks its exit code, stdout and stderr separately.
 #   cmake -DEXE=<exe> -DARGS=<a^^b^^c> [-DEXPECT_EXIT=n] [-DOUT=<regex>] [-DERR=<regex>] [-DNOT_OUT=<regex>]
 #         [-DNOT_ERR=<regex>] [-DOUT_EMPTY=1] [-DCOPY=<src=>dst^^..>] [-DPRE=<a^^b>] [-DFILE_MATCH=<path=>regex^^..>]
-#         [-DFILE_NOT_MATCH=<path=>regex^^..>] [-DFILE_ABSENT=<path^^..>] [-DKEEP_DATA=1] -P run_case.cmake
+#         [-DFILE_NOT_MATCH=<path=>regex^^..>] [-DFILE_SMALLER=<path=>bytes^^..>] [-DFILE_ABSENT=<path^^..>] [-DKEEP_DATA=1] -P run_case.cmake
 # Arguments are separated by ^^; <empty> stands for an empty argument. The data folder
 # (NEXUS_API_TOOL_DATA_DIR) is emptied first unless KEEP_DATA is set. PRE is a command run first that must exit 0.
 
@@ -104,6 +104,19 @@ foreach(kind MATCH NOT_MATCH)
         endif()
     endforeach()
 endforeach()
+if(DEFINED FILE_SMALLER)
+    split(pairs "${FILE_SMALLER}")
+    foreach(pair IN LISTS pairs)
+        string(FIND "${pair}" "=>" at)
+        string(SUBSTRING "${pair}" 0 ${at} path)
+        math(EXPR at "${at} + 2")
+        string(SUBSTRING "${pair}" ${at} -1 limit)
+        file(SIZE "${path}" size)
+        if(NOT size LESS limit)
+            string(APPEND failures "${path} is ${size} bytes, expected under ${limit}\n")
+        endif()
+    endforeach()
+endif()
 if(DEFINED FILE_ABSENT)
     split(paths "${FILE_ABSENT}")
     foreach(path IN LISTS paths)

@@ -118,7 +118,7 @@ The data comes from two files beside the exe, or in `%LOCALAPPDATA%\nexus-api-to
 (the `NEXUS_API_TOOL_DATA_DIR` environment variable names another folder; the tests use that):
 `nexus-api-tool-usage.jsonl` (every request: time, command, API, status, and the limits Nexus reported) and
 `nexus-api-tool-state.json` (the time of the last request of each kind, and the last reported limits). The log keeps
-8 days once it passes 8 MB.
+8 days (at most the newest 4 MB of them) once it passes 8 MB.
 
 ### Changing a description page
 
