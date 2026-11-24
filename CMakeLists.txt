@@ -215,3 +215,9 @@ nat_test(desc_init_preamble_id EXIT 1 ERR "reserved" COPY "${TESTS}/desc_root=>$
 nat_test(desc_build_preamble_id EXIT 1 ERR "reserved" COPY "${TESTS}/desc_root=>${TEST_WORK}/preamble_root2"
          PRE desc-new 8 --root ${TEST_WORK}/preamble_root2 --template preambleid --offline --force
          ARGS desc-build 8 --root ${TEST_WORK}/preamble_root2)
+
+# M9/B3: in --list, a bad line (a header, a non-numeric id, too many values) fails only that line; the run goes on.
+# A quoted CSV value ("266") reads as 266; # lines are comments.
+nat_test(list_bad_line_continues EXIT 1 REPLAY ${TESTS}/replay/desc.json ARGS desc --list ${TESTS}/fixtures/list_with_bad_lines.txt --interval 0
+         OUT "\"line\":2,[^\n]*\"ok\":false[^\n]*mod id must be a number.*\"line\":3,[^\n]*\"ok\":true[^\n]*Replayed Mod.*\"line\":4,[^\n]*\"ok\":false.*\"line\":5,[^\n]*\"ok\":false"
+         ERR "3 of 4 items failed")

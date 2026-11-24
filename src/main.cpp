@@ -175,6 +175,13 @@ struct ReportedFailure : Failure {
 [[noreturn]] void fail(const std::string& message) { throw Failure(1, message); }
 [[noreturn]] void bad_args(const std::string& message) { throw Failure(2, message + " (see --help)"); }
 
+// A bad argument that belongs to one item (the mod id or file number), not to the whole run. With --list it fails only
+// that line; on its own it is exit code 2 like any bad argument.
+struct BadItem : Failure {
+    explicit BadItem(const std::string& message) : Failure(2, message + " (see --help)") {}
+};
+[[noreturn]] void bad_item(const std::string& message) { throw BadItem(message); }
+
 std::wstring to_wide(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -2648,9 +2655,9 @@ json run_one(const CommandSpec& spec, const std::vector<std::string>& positional
     bool lists_user = command == "list-mods";
     bool takes_file = spec.positional == 2;
     if (static_cast<int>(positional.size()) != spec.positional + 1)
-        bad_args(command + (lists_user ? " needs a user name" : takes_file ? " needs a mod id and a file number" : " needs a mod id"));
-    if (!lists_user && !all_digits(positional[1])) bad_args("the mod id must be a number");
-    if (takes_file && command != "desc-set" && !all_digits(positional[2])) bad_args("the file number must be a number");
+        bad_item(command + (lists_user ? " needs a user name" : takes_file ? " needs a mod id and a file number" : " needs a mod id"));
+    if (!lists_user && !all_digits(positional[1])) bad_item("the mod id must be a number");
+    if (takes_file && command != "desc-set" && !all_digits(positional[2])) bad_item("the file number must be a number");
     if ((command == "dl-file" || command == "save-desc") && option("--dest").empty()) bad_args(command + " needs --dest <path>");
     if ((command == "set-desc" || command == "upload-file") && option("--file").empty()) bad_args(command + " needs --file <path>");
     if (command == "upload-file" && (option("--name").empty() || option("--file-version").empty())) bad_args("upload-file needs --name and --file-version");
@@ -2727,7 +2734,7 @@ int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std
         std::vector<std::string> args = {spec.name};
         std::string token;
         for (char c : line + " ") {
-            if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|') {
+            if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' || c == '"') {  // " so a quoted CSV reads too
                 if (!token.empty()) args.push_back(token);
                 token.clear();
             } else {
@@ -2753,8 +2760,12 @@ int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std
             print(row.dump(-1, ' ', false, json::error_handler_t::replace) + "\n");
             std::fprintf(stderr, "Stopped at line %d (item %zu of %zu): %s\n", items[i].first, i + 1, items.size(), e.what());
             return 3;
+        } catch (const BadItem& e) {  // this line's own arguments (a header line, a missing file number): only it fails
+            row["ok"] = false;
+            row["error"] = e.what();
+            ++failed;
         } catch (const Failure& e) {
-            if (e.code == 2) throw;  // a bad argument applies to every line
+            if (e.code == 2) throw;  // a bad option applies to every line
             row["ok"] = false;
             row["error"] = e.what();
             ++failed;

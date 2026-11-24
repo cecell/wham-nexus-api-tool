@@ -81,7 +81,10 @@ Each line of the file holds what the command takes: a mod id, a mod id and a fil
 spaces or commas. `#` starts a comment. It works with the read and download commands: `desc`, `changelog`, `files`,
 `archived-files`, `file-note`, `contents`, `dl-file`, `reqs`, `dependents`, `list-mods` and `save-desc`. The output is one
 JSON object per line: `line`, `args`, `ok`, and `result` or `error`. A failed item doesn't stop the others; a rate limit
-does, so the run can be resumed from that line.
+does, so the run can be resumed from that line. Blank lines and comments are skipped. Any other line is an item, so a
+header line (`mod_id file_id`) or a line with a wrong value shows as a failed item with its `error`, and the run goes on.
+Quotes around values are ignored, so a CSV with `"123","456"` reads too. The exit code is 1 if any item failed. A bad
+option (say `--max-size 5XB`) applies to every line and stops the run with exit code 2.
 
 ### Limits
 
