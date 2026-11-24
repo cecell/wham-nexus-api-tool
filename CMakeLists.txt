@@ -129,10 +129,9 @@ set_tests_properties(desc_set_unknown PROPERTIES DEPENDS desc_new)
 nat_test(desc_new_needs_template EXIT 2 ERR "desc-new needs --template" ARGS desc-new 5 --root .)
 nat_test(desc_set_needs_text EXIT 2 ERR "desc-set takes --file <path> or --text <text>" ARGS desc-set 5 intro --root .)
 
-# Tests of the commands only the private copy has. The public copy has no such file.
-if(EXISTS ${TESTS}/private_tests.cmake)
-    include(${TESTS}/private_tests.cmake)
-endif()
+# This copy has no permissions or search-files command: both must stay unknown commands.
+nat_test(no_permissions_command EXIT 2 OUT_EMPTY ERR "unknown command permissions" ARGS permissions 1)
+nat_test(no_search_files_command EXIT 2 OUT_EMPTY ERR "unknown command search-files" ARGS search-files)
 
 # C1: an option that takes a value never takes the next --option as its value, and an empty value is refused.
 # Nothing may be sent: the data folder must have no replay-requests.jsonl afterwards.
