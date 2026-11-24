@@ -1,0 +1,4 @@
+{"rules": [
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/games/skyrimspecialedition/mods/1", "status": 200,
+   "body": {"data": {"id": "mod-uuid-1", "name": "Test Mod", "description": "Old text"}}}
+]}

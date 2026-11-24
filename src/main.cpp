@@ -128,6 +128,8 @@ OPTIONS
                       --per s|m|h|d sets the window (second, minute, hour, day; default hour)
   --verbose           with --help: the calls each command makes and how many runs the limits allow
   --help, --version
+  An option that takes a value refuses an empty value and one that starts with --, so a forgotten value
+  can't swallow the next option (say --dry-run). Write --option=<value> for a value that starts with --.
 
 RATE LIMITS
   Nexus Mods API: 2000/hr per API key (v1 and v3 are counted separately), and 20,000/day.
@@ -2651,8 +2653,21 @@ int run(const std::vector<std::string>& args) {
     std::map<std::string, std::string> options;
     bool help = false, limit_flag = false;
     for (size_t i = 0; i < args.size(); ++i) {
-        const std::string& a = args[i];
-        if (a == "--help" || a == "-h" || a == "help") {
+        std::string a = args[i];
+        // --option=value: the only way to pass a value that starts with "--".
+        std::string inline_value;
+        bool has_inline = false;
+        size_t eq = a.find('=');
+        if (a.rfind("--", 0) == 0 && eq != std::string::npos && with_value.count(a.substr(0, eq))) {
+            inline_value = a.substr(eq + 1);
+            a.erase(eq);
+            has_inline = true;
+        }
+        if (has_inline) {
+            // An option's value never comes from the next argument here, so nothing can be swallowed.
+            if (inline_value.empty()) bad_args(a + " needs a value, and it was empty");
+            options[a] = inline_value;
+        } else if (a == "--help" || a == "-h" || a == "help") {
             help = true;
         } else if (a == "--version") {
             print(std::string(kToolName) + " " + kToolVersion + "\n");
@@ -2661,7 +2676,13 @@ int run(const std::vector<std::string>& args) {
             limit_flag = true;
             if (i + 1 < args.size() && all_digits(args[i + 1])) options[a] = args[++i];
         } else if (with_value.count(a)) {
+            // A forgotten value must not take the next option (say --dry-run) as the value: that option would be
+            // lost and the command would run for real. A value that really starts with -- is written --option=value.
             if (i + 1 >= args.size()) bad_args(a + " needs a value");
+            const std::string& value = args[i + 1];
+            if (value.rfind("--", 0) == 0)
+                bad_args(a + " needs a value, but the next argument is " + value + ". For a value that starts with --, write " + a + "=<value>");
+            if (value.empty()) bad_args(a + " needs a value, and it was empty");
             options[a] = args[++i];
         } else if (flags.count(a)) {
             options[a] = "1";

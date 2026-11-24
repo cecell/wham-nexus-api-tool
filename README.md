@@ -228,6 +228,10 @@ Archives must be under 100 MiB. `--dry-run` checks everything and uploads nothin
 
 Uploads and page changes show on the mod page right away, so try `--dry-run` first.
 
+An option that takes a value (`--name`, `--file-version`, `--note`, `--backup-dir`...) refuses an empty value and a value
+that starts with `--`, so a forgotten value can't swallow the next option, such as `--dry-run`, and make the change for
+real. For a value that really starts with `--`, write `--note=--value`.
+
 ## Exit codes
 
 `0` ok, `1` the request failed, `2` bad arguments, `3` rate limited (by Nexus Mods or Cloudflare; the error says which and

@@ -133,3 +133,39 @@ nat_test(desc_set_needs_text EXIT 2 ERR "desc-set takes --file <path> or --text 
 if(EXISTS ${TESTS}/private_tests.cmake)
     include(${TESTS}/private_tests.cmake)
 endif()
+
+# C1: an option that takes a value never takes the next --option as its value, and an empty value is refused.
+# Nothing may be sent: the data folder must have no replay-requests.jsonl afterwards.
+set(ARCHIVE ${TESTS}/fixtures/small.7z)
+foreach(case version name note changelog)
+    if(case STREQUAL "version")
+        set(args upload-file 1 --file ${ARCHIVE} --name n --file-version --dry-run)
+        set(opt --file-version)
+    elseif(case STREQUAL "name")
+        set(args upload-file 1 --file ${ARCHIVE} --name --dry-run --file-version 1.0)
+        set(opt --name)
+    elseif(case STREQUAL "note")
+        set(args upload-file 1 --file ${ARCHIVE} --name n --file-version 1.0 --note --dry-run)
+        set(opt --note)
+    else()
+        set(args upload-file 1 --file ${ARCHIVE} --name n --file-version 1.0 --changelog --dry-run)
+        set(opt --changelog)
+    endif()
+    nat_test(option_eats_dry_run_${case} EXIT 2 OUT_EMPTY ERR "${opt} needs a value" REPLAY ${TESTS}/replay/v3_mod.json ARGS ${args}
+             FILE_ABSENT ${TEST_DATA}/option_eats_dry_run_${case}/replay-requests.jsonl)
+endforeach()
+nat_test(option_eats_dry_run_backup_dir EXIT 2 OUT_EMPTY ERR "--backup-dir needs a value" REPLAY ${TESTS}/replay/v3_mod.json
+         ARGS set-desc 1 --file ${TESTS}/desc_page.bbcode --backup-dir --dry-run
+         FILE_ABSENT ${TEST_DATA}/option_eats_dry_run_backup_dir/replay-requests.jsonl)
+nat_test(option_empty_version EXIT 2 OUT_EMPTY ERR "--file-version needs a value" REPLAY ${TESTS}/replay/v3_mod.json
+         ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version <empty> --dry-run
+         FILE_ABSENT ${TEST_DATA}/option_empty_version/replay-requests.jsonl)
+nat_test(option_empty_note EXIT 2 OUT_EMPTY ERR "--note needs a value" REPLAY ${TESTS}/replay/v3_mod.json
+         ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version 1.0 --note <empty> --dry-run
+         FILE_ABSENT ${TEST_DATA}/option_empty_note/replay-requests.jsonl)
+nat_test(option_value_last EXIT 2 OUT_EMPTY ERR "--file-version needs a value" ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version)
+# --option=value passes a value that starts with --; the dry run makes only the GET.
+nat_test(option_equals_value OUT "\"dry_run\": true" REPLAY ${TESTS}/replay/v3_mod.json
+         ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version=1.0 --note=--see-the-readme-- --dry-run --interval 0
+         FILE_MATCH "${TEST_DATA}/option_equals_value/replay-requests.jsonl=>GET"
+         FILE_NOT_MATCH "${TEST_DATA}/option_equals_value/replay-requests.jsonl=>POST|PATCH|PUT")
