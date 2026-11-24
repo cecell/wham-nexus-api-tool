@@ -1977,6 +1977,9 @@ std::vector<DescPart> split_description(const std::string& text) {
         if (read_marker(line, id, sub, rest)) {
             if (!sub.empty() && id != current_section)
                 fail("line " + std::to_string(line_no) + ": subsection " + id + "." + sub + " isn't inside section " + id);
+            if (sub.empty() && id == "preamble")
+                fail("line " + std::to_string(line_no) + ": the section id preamble is reserved for the text before the first marker; "
+                     "rename that section's marker");
             DescPart p;
             p.id = id;
             p.sub = sub;
@@ -2039,17 +2042,21 @@ struct Renderer {
     json vars;
     std::set<std::string> missing;
 
-    std::string partial(const std::string& name) {
+    // The partial's text, or false when there is no such file (it is then listed in `missing`).
+    bool partial(const std::string& name, std::string& text) {
         std::vector<fs::path> where = {project.dir / L"partials"};
         if (project.page.contains("template") && project.page["template"].is_string())
             where.push_back(project.root / L"templates" / to_wide(project.page["template"].get<std::string>()) / L"partials");
         where.push_back(project.root / L"templates" / L"_shared");
         for (const auto& d : where) {
             fs::path f = d / to_wide(name + ".bbcode");
-            if (fs::exists(f)) return normalize_text(read_file(f));
+            if (fs::exists(f)) {
+                text = normalize_text(read_file(f));
+                return true;
+            }
         }
         missing.insert("partial " + name);
-        return "{{> " + name + "}}";
+        return false;
     }
 
     std::string render(const std::string& text, int depth = 0) {
@@ -2077,7 +2084,11 @@ struct Renderer {
             };
             inner = trim(inner);
             if (!inner.empty() && inner[0] == '>') {
-                out += render(partial(trim(inner.substr(1))), depth + 1);
+                // A missing partial keeps its placeholder and is not rendered again: rendering "{{> name}}" would
+                // look for the same partial forever and end in the "more than 10 deep" error instead of naming it.
+                std::string body;
+                if (partial(trim(inner.substr(1)), body)) out += render(body, depth + 1);
+                else out += text.substr(i, end + 2 - i);
             } else if (vars.contains(inner) && !vars[inner].is_null()) {
                 out += vars[inner].is_string() ? vars[inner].get<std::string>() : vars[inner].dump();
             } else {
@@ -2167,6 +2178,7 @@ Built build_description(const Project& p, const Target& t, bool allow_html) {
     for (const auto& s : p.page["sections"]) {
         std::string id = s.value("id", std::string());
         if (!valid_part_id(id)) fail("page.json: section id \"" + id + "\" must be 1-40 characters of a-z, 0-9 and _");
+        if (id == "preamble") fail("page.json: the section id preamble is reserved for the text before the first section; rename it");
         if (!ids.insert(id).second) fail("page.json: section " + id + " is listed twice");
         DescPart sec{id, "", heading_of(s, section_style), body_of(s.value("file", section_file_name(id, "")))};
         b.parts.push_back(sec);

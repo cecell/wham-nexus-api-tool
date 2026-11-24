@@ -202,3 +202,16 @@ nat_test(desc_push_readback_fails EXIT 1 ERR "maintenance" REPLAY ${TESTS}/repla
          ARGS desc-push 3 --root ${PUSH_ROOT} --interval 0
          FILE_MATCH "${PUSH_ROOT}/skyrimspecialedition/3/.nat/last_pushed.bbcode=>Test Mod does things"
                     "${TEST_DATA}/desc_push_readback_fails/replay-requests.jsonl=>PATCH")
+
+# I3: a missing partial is named in the error (it used to recurse into "partials include each other more than 10 deep").
+nat_test(desc_build_missing_partial EXIT 1 OUT_EMPTY ERR "not filled in: partial nosuch" NOT_ERR "deep"
+         COPY "${TESTS}/desc_root=>${TEST_WORK}/partial_root" PRE desc-new 6 --root ${TEST_WORK}/partial_root --template nopartial --offline --force
+         ARGS desc-build 6 --root ${TEST_WORK}/partial_root)
+# M1: the section id "preamble" is reserved: it would share preamble.bbcode and the part name with the real preamble.
+nat_test(desc_split_preamble_id EXIT 1 OUT_EMPTY ERR "reserved" ARGS desc-split --file ${TESTS}/fixtures/preamble_section.bbcode)
+nat_test(desc_init_preamble_id EXIT 1 ERR "reserved" COPY "${TESTS}/desc_root=>${TEST_WORK}/preamble_root"
+         ARGS desc-init 7 --root ${TEST_WORK}/preamble_root --from-file ${TESTS}/fixtures/preamble_section.bbcode
+         FILE_ABSENT ${TEST_WORK}/preamble_root/skyrimspecialedition/7/page.json)
+nat_test(desc_build_preamble_id EXIT 1 ERR "reserved" COPY "${TESTS}/desc_root=>${TEST_WORK}/preamble_root2"
+         PRE desc-new 8 --root ${TEST_WORK}/preamble_root2 --template preambleid --offline --force
+         ARGS desc-build 8 --root ${TEST_WORK}/preamble_root2)

@@ -160,7 +160,7 @@ A mod's project is `<projects root>\<game>\<mod id>\`: `page.json` and one `.bbc
 `nat-s-<section>` starts a section, `nat-ss-<section>-<subsection>` a subsection of it. Ids are 1-40 characters of
 a-z, 0-9 and `_`. The marker shows nothing on the page, carries the id, and stays in place when the page is edited
 on the site (other empty tags are removed by the site's editor; unknown tags show as text). Text before the first
-marker is the `preamble`.
+marker is the `preamble`, so `preamble` can't be a section id.
 
 **page.json**
 
