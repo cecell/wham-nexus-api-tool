@@ -165,6 +165,13 @@ struct RateLimited : Failure {
     RateLimited(const std::string& who, long long seconds, const std::string& message) : Failure(3, message), by(who), retry_after(seconds) {}
 };
 
+// A failure that still has something to report on stdout, for example a file that was uploaded before a later step
+// failed. wmain prints `report` as JSON on stdout and the message on stderr.
+struct ReportedFailure : Failure {
+    json report;
+    ReportedFailure(int exit_code, const std::string& message, json r) : Failure(exit_code, message), report(std::move(r)) {}
+};
+
 [[noreturn]] void fail(const std::string& message) { throw Failure(1, message); }
 [[noreturn]] void bad_args(const std::string& message) { throw Failure(2, message + " (see --help)"); }
 
@@ -1596,38 +1603,73 @@ json cmd_upload_file(const Target& t, const UploadArgs& a) {
     json request = {{"size_bytes", size}, {"filename", filename}, {"md5", md5_of(data, true)}};
     json upload = v3_call("POST", "/uploads", &request)["data"];
     std::string upload_id = text_of(upload, "id");
-    // The presigned URL signs these three headers, so they must be exactly this.
-    Http put = api_send(Api::Storage, "PUT", text_of(upload, "presigned_url"),
-                    {"Content-Disposition: attachment; filename=\"" + filename + "\"", "Content-MD5: " + md5_of(data, false),
-                     "Content-Type: application/octet-stream"},
-                    data, [](const char*, size_t) {});
-    if (put.status < 200 || put.status >= 300)
-        fail("sending the file to Nexus Mods' storage failed: it answered with HTTP " + std::to_string(put.status) + ".");
-    v3_call("POST", "/uploads/" + upload_id + "/finalise");
-    std::string state;
-    for (int tries = 0; tries < 90 && state != "available"; ++tries) {
-        Sleep(2000);
-        state = text_of(v3_call("GET", "/uploads/" + upload_id)["data"], "state");
-    }
-    if (state != "available") fail("Nexus never finished processing the upload (state: " + state + ")");
+    // From here on something has reached Nexus. Whatever fails later, the output must say how far it got, so that the
+    // natural next step (running the command again) doesn't upload a second copy.
+    bool finalised = false, file_created = false;
+    try {
+        // The presigned URL signs these three headers, so they must be exactly this.
+        Http put = api_send(Api::Storage, "PUT", text_of(upload, "presigned_url"),
+                            {"Content-Disposition: attachment; filename=\"" + filename + "\"", "Content-MD5: " + md5_of(data, false),
+                             "Content-Type: application/octet-stream"},
+                            data, [](const char*, size_t) {});
+        if (put.status < 200 || put.status >= 300)
+            fail("sending the file to Nexus Mods' storage failed: it answered with HTTP " + std::to_string(put.status) + ".");
+        v3_call("POST", "/uploads/" + upload_id + "/finalise");
+        finalised = true;
+        std::string state;
+        for (int tries = 0; tries < 90 && state != "available"; ++tries) {
+            Sleep(2000);
+            state = text_of(v3_call("GET", "/uploads/" + upload_id)["data"], "state");
+        }
+        if (state != "available") fail("Nexus never finished processing the upload (state: " + state + ")");
 
-    json file = {{"upload_id", upload_id}, {"name", a.name}, {"version", a.version}, {"file_category", category},
-                 {"show_requirements_pop_up", false}, {"allow_mod_manager_download", true}, {"update_mod_version", a.set_mod_version}};
-    if (!a.note.empty()) file["description"] = a.note;
-    json created;
-    if (a.replaces.empty()) {
-        file["mod_id"] = mod_uuid;
-        created = v3_call("POST", "/mod-files", &file);
-    } else {
-        file["archive_existing_file"] = true;
-        created = v3_call("POST", "/mod-files/" + group + "/versions", &file);
-    }
-    out["uploaded"] = true;
-    out["result"] = created.is_object() ? value_of(created, "data") : json(nullptr);
-    if (!a.changelog.empty()) {
-        json entry = {{"version", a.version}, {"changelog", a.changelog}};
-        v3_call("POST", "/mods/" + mod_uuid + "/changelogs", &entry);
-        out["changelog_added"] = true;
+        json file = {{"upload_id", upload_id}, {"name", a.name}, {"version", a.version}, {"file_category", category},
+                     {"show_requirements_pop_up", false}, {"allow_mod_manager_download", true}, {"update_mod_version", a.set_mod_version}};
+        if (!a.note.empty()) file["description"] = a.note;
+        json created;
+        if (a.replaces.empty()) {
+            file["mod_id"] = mod_uuid;
+            created = v3_call("POST", "/mod-files", &file);
+        } else {
+            file["archive_existing_file"] = true;
+            created = v3_call("POST", "/mod-files/" + group + "/versions", &file);
+        }
+        file_created = true;
+        out["uploaded"] = true;
+        out["result"] = created.is_object() ? value_of(created, "data") : json(nullptr);
+        if (!a.changelog.empty()) {
+            json entry = {{"version", a.version}, {"changelog", a.changelog}};
+            v3_call("POST", "/mods/" + mod_uuid + "/changelogs", &entry);
+            out["changelog_added"] = true;
+        }
+    } catch (const std::exception& e) {
+        json report = out;
+        report["uploaded"] = file_created;
+        report["upload_id"] = upload_id;
+        if (file_created && !a.changelog.empty()) report["changelog_added"] = false;
+        report["error"] = e.what();
+        std::string message = e.what();
+        if (file_created) {
+            const json& r = out["result"];
+            std::string id = r.is_object() ? text_of(r, "id") : std::string();
+            message = "the file WAS uploaded (" + filename + " is on mod " + t.mod + " as \"" + a.name + "\" " + a.version +
+                      (id.empty() ? std::string() : ", file id " + id) + (a.replaces.empty() ? "" : "; file " + a.replaces + " was archived") +
+                      "), but a later step failed: " + e.what() + " Don't run upload-file again for it: that would upload a second copy" +
+                       (a.replaces.empty() ? "" : " and archive this one") + "." +
+                       (a.changelog.empty() ? "" : " The changelog was not added; add it on the mod page.");
+            report["message"] = "the file was uploaded; only a later step failed. Don't run upload-file again for it.";
+        } else {
+            message += " The upload " + upload_id + (finalised ? " was sent and finalised, but no file was created from it." : " was started, but no file was created from it.") +
+                       " Check the mod's files before trying again.";
+            report["message"] = "no file was created from this upload";
+        }
+        int code = 1;
+        if (auto rl = dynamic_cast<const RateLimited*>(&e)) {
+            code = 3;
+            report["rate_limited_by"] = rl->by;
+            report["retry_after"] = rl->retry_after;
+        }
+        throw ReportedFailure(code, message, report);
     }
     return out;
 }
@@ -2758,6 +2800,10 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const RateLimited& e) {
         json j = {{"error", e.what()}, {"rate_limited_by", e.by}, {"retry_after", e.retry_after}};
         print(j.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return e.code;
+    } catch (const ReportedFailure& e) {
+        print(e.report.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
         std::fprintf(stderr, "error: %s\n", e.what());
         return e.code;
     } catch (const Failure& e) {

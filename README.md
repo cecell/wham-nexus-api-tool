@@ -226,6 +226,11 @@ one is archived. `--replaces` takes the file number from the `files` command. Ot
 Names may use letters, digits, spaces and `_ ' ( ) . -`, up to 50 characters. Versions may use letters, digits and `. -`.
 Archives must be under 100 MiB. `--dry-run` checks everything and uploads nothing.
 
+If a step fails after the file was created (the changelog, or a rate limit), the output still says so: stdout has the
+JSON with `"uploaded": true`, the file's `result` and the `error`, and stderr says the file WAS uploaded. Don't run the
+command again then: that uploads a second copy. A failure after the archive was sent but before a file was created
+gives `"uploaded": false` and the `upload_id`.
+
 Uploads and page changes show on the mod page right away, so try `--dry-run` first.
 
 An option that takes a value (`--name`, `--file-version`, `--note`, `--backup-dir`...) refuses an empty value and a value

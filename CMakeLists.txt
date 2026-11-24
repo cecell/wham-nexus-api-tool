@@ -169,3 +169,12 @@ nat_test(option_equals_value OUT "\"dry_run\": true" REPLAY ${TESTS}/replay/v3_m
          ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version=1.0 --note=--see-the-readme-- --dry-run --interval 0
          FILE_MATCH "${TEST_DATA}/option_equals_value/replay-requests.jsonl=>GET"
          FILE_NOT_MATCH "${TEST_DATA}/option_equals_value/replay-requests.jsonl=>POST|PATCH|PUT")
+
+# I2: a failure after the file was created must still say (stdout JSON and stderr) that the file WAS uploaded.
+set(UPLOAD_ARGS upload-file 1 --file ${ARCHIVE} --name n --file-version 1.0 --changelog "Fixed a thing" --interval 0)
+nat_test(upload_changelog_fails EXIT 1 REPLAY ${TESTS}/replay/upload_changelog_fails.json ARGS ${UPLOAD_ARGS}
+         OUT "\"uploaded\": true.*file-uuid-9.*\"changelog_added\": false" ERR "WAS uploaded.*file-uuid-9.*Don't run upload-file again")
+nat_test(upload_changelog_throttled EXIT 3 REPLAY ${TESTS}/replay/upload_changelog_throttled.json ARGS ${UPLOAD_ARGS}
+         OUT "\"uploaded\": true.*\"rate_limited_by\": \"Cloudflare\".*\"retry_after\": 77" ERR "WAS uploaded")
+nat_test(upload_create_fails EXIT 1 REPLAY ${TESTS}/replay/upload_create_fails.json ARGS ${UPLOAD_ARGS}
+         OUT "\"uploaded\": false.*\"upload_id\": \"up-1\"" ERR "up-1.*no file was created")

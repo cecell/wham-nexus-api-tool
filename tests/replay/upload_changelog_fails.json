@@ -1,0 +1,9 @@
+{"rules": [
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/games/skyrimspecialedition/mods/1", "body": {"data": {"id": "mod-uuid-1", "name": "Test Mod", "description": "Old text"}}},
+  {"method": "POST", "url": "https://api.nexusmods.com/v3/uploads", "body": {"data": {"id": "up-1", "presigned_url": "https://storage.test/bucket/up-1?X-Signature=abc"}}},
+  {"method": "PUT", "url": "https://storage.test/bucket/up-1", "status": 200},
+  {"method": "POST", "url": "https://api.nexusmods.com/v3/uploads/up-1/finalise", "status": 200},
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/uploads/up-1", "body": {"data": {"id": "up-1", "state": "available"}}},
+  {"method": "POST", "url": "https://api.nexusmods.com/v3/mod-files", "status": 201, "body": {"data": {"id": "file-uuid-9", "name": "n", "version": "1.0"}}},
+  {"method": "POST", "url": "https://api.nexusmods.com/v3/mods/mod-uuid-1/changelogs", "status": 500, "body": {"message": "changelog service down"}}
+]}
