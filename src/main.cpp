@@ -144,6 +144,7 @@ API KEY
 FILES
   nexus-api-tool-usage.jsonl and nexus-api-tool-state.json beside the exe (or in %LOCALAPPDATA%\nexus-api-tool
   when that folder can't be written): every request made, and the last limits Nexus Mods reported.
+  NEXUS_API_TOOL_DATA_DIR names another folder for them (and for the settings file).
 
 EXIT CODES
   0 ok   1 the request failed   2 bad arguments   3 rate limited (the error says whether by Nexus Mods
@@ -244,9 +245,68 @@ std::string connection_problem(DWORD code, const std::wstring& host) {
     }
 }
 
+// An environment variable of this process only (never the registry), or "".
+std::string env_text(const wchar_t* name) {
+    std::wstring buf(32768, L'\0');
+    DWORD n = GetEnvironmentVariableW(name, buf.data(), static_cast<DWORD>(buf.size()));
+    return n > 0 && n < buf.size() ? to_utf8(buf.substr(0, n)) : std::string();
+}
+
+std::string read_file(const fs::path& path);
+fs::path data_dir();
+bool valid_utf8(const std::string& s);
+
+// Tests: NEXUS_API_TOOL_REPLAY=<file.json> answers every request from that file and never opens a connection.
+// The file holds {"rules": [{"method", "url" (without its query string), "status", "headers", "body" (text or JSON),
+// "times" (optional: how many requests the rule answers)}]}; the first rule that matches and isn't used up answers.
+// A request no rule matches fails. Every request is appended to replay-requests.jsonl in the data folder.
+bool replay_on() { return !env_text(L"NEXUS_API_TOOL_REPLAY").empty(); }
+
+Http replay_send(const std::string& method, const std::string& url, const std::string& body,
+                 const std::function<void(const char*, size_t)>& sink) {
+    static json rules;
+    static std::vector<int> used;
+    if (rules.is_null()) {
+        std::string file = env_text(L"NEXUS_API_TOOL_REPLAY");
+        json j = json::parse(read_file(fs::u8path(file)), nullptr, false);
+        rules = j.is_object() && j.contains("rules") && j["rules"].is_array() ? j["rules"] : json::array();
+        used.assign(rules.size(), 0);
+    }
+    std::string bare = url.substr(0, url.find('?'));
+    {
+        json entry = {{"method", method}, {"url", bare}};
+        entry["body"] = body.size() <= 8192 && valid_utf8(body) ? json(body) : json(std::to_string(body.size()) + " bytes");
+        std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+        FILE* f = _wfopen((data_dir() / L"replay-requests.jsonl").c_str(), L"ab");
+        if (f) {
+            std::fwrite(line.data(), 1, line.size(), f);
+            std::fclose(f);
+        }
+    }
+    for (size_t i = 0; i < rules.size(); ++i) {
+        const json& r = rules[i];
+        if (r.value("method", std::string("GET")) != method || r.value("url", std::string()) != bare) continue;
+        if (r.contains("times") && used[i] >= r["times"].get<int>()) continue;
+        ++used[i];
+        Http result;
+        result.status = r.value("status", 200);
+        if (r.contains("headers"))
+            for (auto& [k, v] : r["headers"].items()) result.headers[lower(k)] = v.get<std::string>();
+        std::string text = !r.contains("body") ? std::string() : r["body"].is_string() ? r["body"].get<std::string>() : r["body"].dump();
+        if (result.status >= 200 && result.status < 300) {
+            if (!text.empty()) sink(text.data(), text.size());
+        } else {
+            result.error_body = text.substr(0, 4096);
+        }
+        return result;
+    }
+    fail("no replay rule for " + method + " " + bare);
+}
+
 // Sends one request. sink receives the body of a 200 response, piece by piece.
 Http send(const std::string& method, const std::string& url, const std::vector<std::string>& headers,
           const std::string& body, const std::function<void(const char*, size_t)>& sink) {
+    if (replay_on()) return replay_send(method, url, body, sink);
     std::wstring wurl = to_wide(encode_url(url));
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
@@ -427,6 +487,14 @@ std::string read_file(const fs::path& path);
 fs::path data_dir() {
     static fs::path dir;
     if (!dir.empty()) return dir;
+    // NEXUS_API_TOOL_DATA_DIR replaces the folder: tests use it to keep away from the real log, state and settings.
+    std::string override_dir = env_text(L"NEXUS_API_TOOL_DATA_DIR");
+    if (!override_dir.empty()) {
+        dir = fs::u8path(override_dir);
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        return dir;
+    }
     auto writable = [](const fs::path& d) {
         fs::path probe = d / L"nexus-api-tool-usage.jsonl";
         HANDLE h = CreateFileW(probe.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,

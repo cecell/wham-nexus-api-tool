@@ -111,8 +111,8 @@ API, and what Nexus Mods last said is left of the limits. Uploads have their own
 Cloudflare. `--verbose` adds a breakdown by command; `--per s|m|h|d` (or `sec`, `second`, `min`, `minute`, `hr`, `hour`,
 `day`) sets the window.
 
-The data comes from two files beside the exe, or in `%LOCALAPPDATA%
-exus-api-tool` when that folder can't be written:
+The data comes from two files beside the exe, or in `%LOCALAPPDATA%\nexus-api-tool` when that folder can't be written
+(the `NEXUS_API_TOOL_DATA_DIR` environment variable names another folder; the tests use that):
 `nexus-api-tool-usage.jsonl` (every request: time, command, API, status, and the limits Nexus reported) and
 `nexus-api-tool-state.json` (the time of the last request of each kind, and the last reported limits). The log keeps
 8 days once it passes 8 MB.
@@ -241,6 +241,10 @@ Needs Visual Studio's C++ tools, CMake, Ninja and vcpkg (`VCPKG_ROOT` set):
 ```
 build.cmd
 ```
+
+`build.cmd` also runs the tests (`ctest`). They never touch the network or the real data folder: each test gets its own
+data folder under `build\test_data`, a dummy API key, and a replay file (`tests\replay\`) that answers every request
+instead of Nexus Mods (`NEXUS_API_TOOL_REPLAY`; a request no rule answers fails).
 
 The result is `build\nexus-api-tool.exe`, a single file with no runtime dependencies. On a machine with a firewall
 that asks about new programs, it has to be allowed to reach the internet the first time.

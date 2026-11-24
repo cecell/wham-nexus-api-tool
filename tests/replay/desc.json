@@ -1,0 +1,6 @@
+{"rules": [
+  {"method": "GET", "url": "https://api.nexusmods.com/v1/games/skyrimspecialedition/mods/266.json", "status": 200,
+   "headers": {"x-rl-hourly-remaining": "1999", "x-rl-hourly-limit": "2000", "x-rl-daily-remaining": "19999", "x-rl-daily-limit": "20000"},
+   "body": {"name": "Replayed Mod", "author": "someone", "uploaded_by": "someone", "version": "1.0", "status": "published",
+            "updated_time": "2026-01-01T00:00:00.000+00:00", "summary": "A summary", "description": "Line one<br />\nLine two &amp; more"}}
+]}
