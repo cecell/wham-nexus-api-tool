@@ -1,0 +1,3 @@
+{"rules": [
+{"method": "POST", "url": "https://api.nexusmods.com/v2/graphql", "body_match": "legacyModsByDomain", "body": {"data": {"legacyModsByDomain": {"totalCount": 1, "nodes": [{"modId": 266, "name": "Unofficial Skyrim Special Edition Patch", "author": "The Unofficial Patch Project Team", "uploader": {"name": "Arthmoor", "memberId": 684492}, "version": "4.3.9c", "status": "published", "adultContent": false, "createdAt": "2016-10-26T20:14:02Z", "updatedAt": "2026-09-05T22:22:09Z", "summary": "A comprehensive bugfixing mod &amp; more."}]}}}}
+]}

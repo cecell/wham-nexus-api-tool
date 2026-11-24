@@ -221,6 +221,49 @@ nat_test(list_bad_line_continues EXIT 1 REPLAY ${TESTS}/replay/desc.json ARGS de
          OUT "\"line\":2,[^\n]*\"ok\":false[^\n]*mod id must be a number.*\"line\":3,[^\n]*\"ok\":true[^\n]*Replayed Mod.*\"line\":4,[^\n]*\"ok\":false.*\"line\":5,[^\n]*\"ok\":false"
          ERR "3 of 4 items failed")
 
+# mods: many mods at once through GraphQL, 50 per request, each request with count set (the API's default page is 20
+# and drops the rest silently). 55 ids are 2 requests (count 50, then 5); ids GraphQL doesn't return are not_found.
+set(FIX ${TESTS}/fixtures)
+set(GQL_LOG replay-requests.jsonl)
+nat_test(mods_chunks REPLAY ${TESTS}/replay/mods_batch.json
+         ARGS mods 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55 --interval 0
+         OUT "\"requested\": 55,[^{]*\"returned\": 53,[^{]*\"not_found\": \\[[ \r\n]*7,[ \r\n]*55[ \r\n]*\\].*\"mod_id\": 1,.*\"uploader\": \"uploader1\",.*\"mod_id\": 3,[^}]*\"status\": \"hidden\".*\"mod_id\": 4,[^}]*\"adult\": true.*\"mod_id\": 54,"
+         FILE_MATCH "${TEST_DATA}/mods_chunks/${GQL_LOG}=>legacyModsByDomain[^\n]*count..:50[}][^\n]*\n[^\n]*legacyModsByDomain[^\n]*count..:5[}]"
+                    "${TEST_DATA}/mods_chunks/nexus-api-tool-usage.jsonl=>\"command\":\"mods\",\"api\":\"graphql\"")
+nat_test(mods_not_found REPLAY ${TESTS}/replay/mods_small.json ARGS mods 266 12604 --interval 0
+         OUT "\"not_found\": \\[[ \r\n]*12604[ \r\n]*\\].*\"summary\": \"A comprehensive bugfixing mod & more.\"")
+nat_test(mods_list_file EXIT 1 REPLAY ${TESTS}/replay/mods_small.json ARGS mods --list ${FIX}/mods_list.txt --interval 0
+         OUT "\"requested\": 2,.*\"not_found\": \\[[ \r\n]*12604[ \r\n]*\\],[ \r\n]*\"invalid\": .[^}]*\"line\": 1,[^}]*\"value\": \"mod_id\".*\"mod_id\": 266"
+         ERR "1 values in .*mods_list.txt aren't mod ids")
+nat_test(mods_truncated_batch EXIT 1 OUT_EMPTY ERR "GraphQL returned 2 of 3 mods" REPLAY ${TESTS}/replay/mods_truncated.json ARGS mods 1,2,3 --interval 0)
+nat_test(mods_needs_ids EXIT 2 OUT_EMPTY ERR "mods needs mod ids" ARGS mods)
+nat_test(mods_bad_id EXIT 2 OUT_EMPTY ERR "\"abc\" isn't a mod id" ARGS mods 12,abc
+         FILE_ABSENT ${TEST_DATA}/mods_bad_id/${GQL_LOG})
+
+# check-updates: which source mods have a file newer than the patch's newest file (or a named patch file), with the
+# newer files' changelogs. Exit code 4 when any is newer, 0 when none is, 1 when a pair can't be checked.
+set(CU_REPLAY ${TESTS}/replay/check_updates.json)
+nat_test(check_updates_newer EXIT 4 REPLAY ${CU_REPLAY} ARGS check-updates --pairs ${FIX}/pairs_mixed.txt --interval 0
+         OUT "\"checked\": 3,[ \r\n]*\"newer\": 2,[ \r\n]*\"failed\": 0,[ \r\n]*\"updates_found\": true.*\"source_mod_id\": 100,.*\"patch_file_id\": 9001,.*\"newer\": true.*\"file_id\": 1002,.*\"Fixed X\",[ \r\n]*\"Added Y\".*\"source_mod_id\": 200,[^}]*\"newer\": false,.*\"source_mod_id\": 300,.*\"patch_file_id\": 5001,.*\"newer\": true.*\"Big update\""
+         NOT_OUT "9002|5002")
+nat_test(check_updates_not_newer REPLAY ${CU_REPLAY} ARGS check-updates --pairs ${FIX}/pairs_not_newer.txt --interval 0
+         OUT "\"updates_found\": false.*\"newer\": false,.*\"newer_files\": \\[\\]")
+nat_test(check_updates_no_changelog EXIT 4 REPLAY ${CU_REPLAY} ARGS check-updates --pairs ${FIX}/pairs_no_changelog.txt --interval 0
+         OUT "\"file_id\": 1003,[^}]*\"changelog\": null[ \r\n]*}[ \r\n]*\\],[ \r\n]*\"changelog_missing\": true")
+nat_test(check_updates_from_reqs EXIT 4 REPLAY ${CU_REPLAY} ARGS check-updates 900 --interval 0
+         OUT "\"checked\": 2,.*\"sources_from_requirements_of\": 900,.*\"mod_id\": 55,[^}]*a mod of another game.*\"reason\": \"an external requirement.*\"source_mod_id\": 100,.*\"source_mod_id\": 200,"
+         FILE_MATCH "${TEST_DATA}/check_updates_from_reqs/${GQL_LOG}=>nexusRequirements")
+nat_test(check_updates_not_found EXIT 1 REPLAY ${CU_REPLAY} ARGS check-updates --pairs ${FIX}/pairs_not_found.txt --interval 0
+         OUT "\"failed\": 1,.*\"source_mod_id\": 777,[^}]*\"ok\": false,[^}]*not_found.*\"source_mod_id\": 200,[^}]*\"ok\": true"
+         ERR "1 of 2 pairs could not be checked")
+nat_test(check_updates_needs_input EXIT 2 OUT_EMPTY ERR "needs a patch mod" ARGS check-updates)
+nat_test(check_updates_not_both EXIT 2 OUT_EMPTY ERR "not both" ARGS check-updates 900 --pairs ${FIX}/pairs_mixed.txt)
+nat_test(check_updates_bad_patch EXIT 2 OUT_EMPTY ERR "<mod>:<file>" ARGS check-updates 900:abc)
+nat_test(check_updates_bad_line EXIT 2 OUT_EMPTY ERR "pairs_bad_line.txt line 2: expected" REPLAY ${CU_REPLAY}
+         ARGS check-updates --pairs ${FIX}/pairs_bad_line.txt FILE_ABSENT ${TEST_DATA}/check_updates_bad_line/${GQL_LOG})
+nat_test(help_new_commands OUT "mods <mod>.*check-updates --pairs.*4 check-updates" ARGS --help)
+nat_test(check_updates_not_listable EXIT 2 ERR "doesn't run from --list" ARGS check-updates --list ${FIX}/pairs_mixed.txt)
+
 # B1/M14: once the usage log passes 8 MB it is pruned (under the lock) to at most 4 MB, so it isn't rewritten on every
 # request when 8 days of entries are over 8 MB. The newest entry is kept.
 add_test(NAME usage_prune_setup COMMAND ${CMAKE_COMMAND} -DOUT_DIR=${TEST_DATA}/usage_prune -P ${TESTS}/make_big_log.cmake)

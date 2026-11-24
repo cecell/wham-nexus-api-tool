@@ -77,6 +77,15 @@ COMMANDS                                                                        
   list-mods <user>                    the mods a user uploaded, newest first              GraphQL
                                       reqs, dependents and list-mods return 50 entries by default,
                                       at most 200 per call; use next_offset from the output with --offset
+  mods <mod>[,<mod>...]               name, author, uploader, version, status, adult flag, GraphQL
+                                      created, updated and summary of many mods, 50 per request;
+                                      ids GraphQL doesn't return are listed in not_found.
+                                      --list <file> takes the ids from a file (one batched run)
+  check-updates <patch>[:<file#>]     which mods the patch requires have a file newer     GraphQL
+                                      than the patch's newest file (or <file#>), with each
+                                      newer file's version and changelog. Exit code 4 if any
+  check-updates --pairs <file>        the same for the pairs in <file>, one per line:
+                                      <source mod> <patch mod>[:<file#>]
 
   save-desc <mod> --dest <path>       save the description page as a BBCode text file     v3
   set-desc <mod> --file <path>        REPLACE the description page with a BBCode text     v3
@@ -116,7 +125,8 @@ OPTIONS
                       (a mod id, a mod id and a file number, or a user name), separated by spaces or
                       commas; # starts a comment. For desc, changelog, files, archived-files, file-note,
                       contents, dl-file, reqs, dependents, list-mods and save-desc. Prints one JSON
-                      object per line, and stops at the first rate limit.
+                      object per line, and stops at the first rate limit. mods --list is one batched
+                      run instead: one JSON object for every id in the file.
   --plain             desc, changelog, file-note: readable text instead of BBCode. Links become
                       text (url), list items - item, headings and spoiler titles their own lines;
                       images are dropped, videos become [video: url], invisible characters (byte-order
@@ -150,7 +160,7 @@ FILES
 
 EXIT CODES
   0 ok   1 the request failed   2 bad arguments   3 rate limited (the error says whether by Nexus Mods
-  or by Cloudflare, and how long to wait)
+  or by Cloudflare, and how long to wait)   4 check-updates: a source mod has a file newer than the patch
 )";
 
 struct Failure : std::runtime_error {
@@ -274,7 +284,8 @@ bool valid_utf8(const std::string& s);
 
 // Tests: NEXUS_API_TOOL_REPLAY=<file.json> answers every request from that file and never opens a connection.
 // The file holds {"rules": [{"method", "url" (without its query string), "status", "headers", "body" (text or JSON),
-// "body_file" (a file beside the replay file, instead of "body"), "times" (optional: how many requests the rule answers)}]};
+// "body_file" (a file beside the replay file, instead of "body"), "times" (optional: how many requests the rule answers),
+// "body_match" (optional: text the request body must contain, which tells GraphQL calls to one URL apart)}]};
 // the first rule that matches and isn't used up answers.
 // A request no rule matches fails. Every request is appended to replay-requests.jsonl in the data folder.
 bool replay_on() { return !env_text(L"NEXUS_API_TOOL_REPLAY").empty(); }
@@ -304,6 +315,7 @@ Http replay_send(const std::string& method, const std::string& url, const std::s
         const json& r = rules[i];
         if (r.value("method", std::string("GET")) != method || r.value("url", std::string()) != bare) continue;
         if (r.contains("times") && used[i] >= r["times"].get<int>()) continue;
+        if (r.contains("body_match") && body.find(r["body_match"].get<std::string>()) == std::string::npos) continue;
         ++used[i];
         Http result;
         result.status = r.value("status", 200);
@@ -1738,6 +1750,184 @@ json cmd_list_mods(const Target& t, const std::string& user) {
     return out;
 }
 
+// ---------------------------------------------------------------- mods (many at once) and check-updates
+
+// Many mods of one game, kBatchSize per legacyModsByDomain call. Each call passes count: without it the API returns
+// only its default page of 20 and drops the rest without a word. A mod the API doesn't return is simply absent from
+// the map (a wrong id, or a mod GraphQL won't show). The nodes come back in any order.
+constexpr int kBatchSize = 50;
+
+bool all_digits(const std::string& s);
+std::vector<std::pair<int, std::vector<std::string>>> read_list(const std::string& list_file);
+
+std::map<long long, json> mods_by_id(const std::string& game, const std::vector<long long>& ids, const std::string& fields) {
+    const std::string query = "query($ids:[CompositeDomainWithIdInput!]!,$count:Int){legacyModsByDomain(ids:$ids,offset:0,count:$count){totalCount nodes{modId " +
+                              fields + "}}}";
+    std::map<long long, json> found;
+    for (size_t i = 0; i < ids.size(); i += kBatchSize) {
+        json list = json::array();
+        for (size_t k = i; k < std::min(ids.size(), i + kBatchSize); ++k) list.push_back({{"gameDomain", game}, {"modId", ids[k]}});
+        json page = graphql(query, {{"ids", list}, {"count", list.size()}})["legacyModsByDomain"];
+        const json& nodes = page["nodes"];
+        if (page.contains("totalCount") && page["totalCount"].is_number_integer() && page["totalCount"].get<size_t>() > nodes.size())
+            fail("GraphQL returned " + std::to_string(nodes.size()) + " of " + std::to_string(page["totalCount"].get<size_t>()) +
+                 " mods in one batch; the rest would be missing, so nothing is reported.");
+        for (const auto& n : nodes) found[id_number(n["modId"])] = n;
+    }
+    return found;
+}
+
+json mod_row(const json& n) {
+    json uploader = n.contains("uploader") && n["uploader"].is_object() ? n["uploader"] : json::object();
+    return {{"mod_id", id_number(n["modId"])}, {"name", value_of(n, "name")}, {"author", value_of(n, "author")},
+            {"uploader", value_of(uploader, "name")}, {"uploader_id", value_of(uploader, "memberId")}, {"version", value_of(n, "version")},
+            {"status", value_of(n, "status")}, {"adult", value_of(n, "adultContent")}, {"created", value_of(n, "createdAt")},
+            {"updated", value_of(n, "updatedAt")}, {"summary", clean_text(text_of(n, "summary"))}};
+}
+
+// ids keep their order; repeats are dropped. invalid holds list-file lines that held no mod id.
+json cmd_mods(const std::string& game, std::vector<long long> ids, const json& invalid) {
+    std::vector<long long> unique;
+    std::set<long long> seen;
+    for (long long id : ids)
+        if (seen.insert(id).second) unique.push_back(id);
+    std::map<long long, json> found =
+        mods_by_id(game, unique, "name author uploader{name memberId} version status adultContent createdAt updatedAt summary");
+    json rows = json::array(), missing = json::array();
+    for (long long id : unique) {
+        auto f = found.find(id);
+        if (f == found.end()) missing.push_back(id);
+        else rows.push_back(mod_row(f->second));
+    }
+    json out = {{"game", game}, {"requested", unique.size()}, {"returned", rows.size()}, {"not_found", missing}};
+    if (!invalid.empty()) out["invalid"] = invalid;
+    out["mods"] = rows;
+    return out;
+}
+
+// "123" or "123:456" (a mod, or a mod and one of its files).
+struct PatchRef {
+    long long mod = 0;
+    long long file = 0;  // 0: the patch's newest file
+};
+
+bool parse_patch_ref(const std::string& s, PatchRef& out) {
+    size_t colon = s.find(':');
+    std::string mod = s.substr(0, colon), file = colon == std::string::npos ? "" : s.substr(colon + 1);
+    if (mod.empty() || mod.size() > 12 || !all_digits(mod)) return false;
+    if (colon != std::string::npos && (file.empty() || file.size() > 12 || !all_digits(file))) return false;
+    out.mod = std::stoll(mod);
+    out.file = file.empty() ? 0 : std::stoll(file);
+    return true;
+}
+
+// Every file of a mod, from GraphQL, with the changelog of each file.
+json files_with_changelog(const std::string& game, long long mod) {
+    return graphql("query($m:ID!,$g:ID!){modFiles(modId:$m,gameId:$g){fileId name version categoryId date changelogText}}",
+                   {{"m", std::to_string(mod)}, {"g", game_number(game)}})["modFiles"];
+}
+
+// Which source mods have a file newer than the patch's newest file (or than the named patch file). pairs are
+// (source, patch); with no pairs, the sources are the patch's own Nexus requirements. Removed files count for neither.
+json cmd_check_updates(const std::string& game, std::vector<std::pair<long long, PatchRef>> pairs, const PatchRef& from_reqs) {
+    json skipped = json::array();
+    if (from_reqs.mod != 0) {
+        Target t{game, std::to_string(from_reqs.mod)};
+        t.limit = kMaxLimit;
+        RequirementPage page = requirement_nodes(t, "nexusRequirements", "modId modName gameId externalRequirement", "name");
+        std::string game_id = game_number(game);
+        for (const auto& n : page.nodes) {
+            if (n.value("externalRequirement", false)) {
+                skipped.push_back({{"name", value_of(n, "modName")}, {"reason", "an external requirement (not on Nexus Mods)"}});
+            } else if (std::to_string(id_number(n["gameId"])) != game_id) {
+                skipped.push_back({{"mod_id", id_number(n["modId"])}, {"name", value_of(n, "modName")}, {"reason", "a mod of another game"}});
+            } else {
+                pairs.push_back({id_number(n["modId"]), from_reqs});
+            }
+        }
+        if (page.total > kMaxLimit)
+            skipped.push_back({{"reason", "only the first " + std::to_string(kMaxLimit) + " of " + std::to_string(page.total) + " requirements were checked"}});
+    }
+
+    std::vector<long long> ids;
+    for (const auto& p : pairs) ids.push_back(p.first), ids.push_back(p.second.mod);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::map<long long, json> info = mods_by_id(game, ids, "name version status updatedAt");
+    auto name_of = [&](long long id) { return info.count(id) ? value_of(info[id], "name") : json(nullptr); };
+
+    std::map<long long, json> files;  // fetched once per mod
+    auto files_of = [&](long long id) -> const json& {
+        if (!files.count(id)) files[id] = files_with_changelog(game, id);
+        return files[id];
+    };
+
+    json rows = json::array();
+    int newer_count = 0, failed = 0;
+    for (const auto& [source, patch] : pairs) {
+        json row = {{"source_mod_id", source}, {"source_name", name_of(source)}, {"patch_mod_id", patch.mod}, {"patch_name", name_of(patch.mod)}};
+        auto bad = [&](const std::string& message) {
+            row["ok"] = false;
+            row["error"] = message;
+            ++failed;
+            rows.push_back(row);
+        };
+        if (!info.count(patch.mod)) { bad("Nexus Mods returned no mod " + std::to_string(patch.mod) + " (the patch): not_found"); continue; }
+        if (!info.count(source)) { bad("Nexus Mods returned no mod " + std::to_string(source) + " (the source): not_found"); continue; }
+
+        // The patch's reference time: the named file, else its newest file that wasn't removed.
+        const json* ref = nullptr;
+        for (const auto& f : files_of(patch.mod)) {
+            if (patch.file != 0 ? f.value("fileId", 0LL) == patch.file
+                                : f.value("categoryId", 0) != 6 && (!ref || f.value("date", 0LL) > ref->value("date", 0LL)))
+                ref = &f;
+        }
+        if (!ref) {
+            bad(patch.file != 0 ? "mod " + std::to_string(patch.mod) + " has no file " + std::to_string(patch.file)
+                                : "mod " + std::to_string(patch.mod) + " has no files to compare against");
+            continue;
+        }
+        long long since = ref->value("date", 0LL);
+        row["patch_file_id"] = value_of(*ref, "fileId");
+        row["patch_file_version"] = value_of(*ref, "version");
+        row["patch_uploaded"] = iso_time(since);
+
+        std::vector<json> later;
+        for (const auto& f : files_of(source))
+            if (f.value("categoryId", 0) != 6 && f.value("date", 0LL) > since) later.push_back(f);
+        std::stable_sort(later.begin(), later.end(), [](const json& a, const json& b) { return a.value("date", 0LL) < b.value("date", 0LL); });
+        json newer = json::array();
+        bool all_have_changelog = true;
+        for (const auto& f : later) {
+            json changelog = json::array();
+            if (f.contains("changelogText") && f["changelogText"].is_array())
+                for (const auto& line : f["changelogText"])
+                    if (line.is_string() && !clean_text(line.get<std::string>()).empty()) changelog.push_back(clean_text(line.get<std::string>()));
+            if (changelog.empty()) all_have_changelog = false;
+            newer.push_back({{"file_id", value_of(f, "fileId")}, {"label", clean_text(text_of(f, "name"))}, {"version", value_of(f, "version")},
+                             {"category", category_key(f.value("categoryId", 0))}, {"uploaded", iso_time(f.value("date", 0LL))},
+                             {"changelog", changelog.empty() ? json(nullptr) : changelog}});
+        }
+        row["ok"] = true;
+        row["newer"] = !newer.empty();
+        row["source_version"] = value_of(info[source], "version");
+        row["source_updated"] = value_of(info[source], "updatedAt");
+        row["newer_files"] = newer;
+        if (!newer.empty() && !all_have_changelog) row["changelog_missing"] = true;  // a newer file gave no changelog
+        if (!newer.empty()) ++newer_count;
+        rows.push_back(row);
+    }
+
+    json out = {{"game", game}, {"checked", pairs.size()}, {"newer", newer_count}, {"failed", failed}, {"updates_found", newer_count > 0}};
+    if (from_reqs.mod != 0) out["sources_from_requirements_of"] = from_reqs.mod;
+    if (!skipped.empty()) out["skipped"] = skipped;
+    out["pairs"] = rows;
+    if (failed > 0)
+        throw ReportedFailure(1, std::to_string(failed) + " of " + std::to_string(pairs.size()) + " pairs could not be checked; see \"error\" on them.", out);
+    return out;
+}
+
+
 // ---------------------------------------------------------------- usage report and --help --verbose
 
 struct CallCost {
@@ -1758,6 +1948,8 @@ const std::vector<CallCost>& call_costs() {
         {"reqs", 0, 1, 0, 0, 0, "+1 GraphQL per 50 entries"},
         {"dependents", 0, 1, 0, 0, 0, "+1 GraphQL per 50 entries"},
         {"list-mods", 0, 2, 0, 0, 0, "+1 GraphQL per 50 mods"},
+        {"mods", 0, 1, 0, 0, 0, "+1 GraphQL per 50 mods"},
+        {"check-updates", 0, 4, 0, 0, 0, "for one source: +1 GraphQL per further source or patch, +1 per 50 mods; --pairs saves 1"},
         {"save-desc", 0, 0, 1, 0, 0, ""},
         {"set-desc", 0, 0, 3, 0, 0, "1 with --dry-run"},
         {"desc-init", 0, 0, 1, 0, 0, "0 with --from-file"},
@@ -2618,6 +2810,8 @@ const std::vector<CommandSpec>& command_specs() {
         {"file-note", 2, {"--plain"}, true},
         {"contents", 2, {}, true},
         {"reqs", 1, paged, true},
+        {"mods", 1, {}, true},
+        {"check-updates", 1, {"--pairs"}, false},
         {"dependents", 1, paged, true},
         {"list-mods", 1, paged, true},
         {"save-desc", 1, {"--dest", "--force"}, true},
@@ -2673,6 +2867,41 @@ json run_one(const CommandSpec& spec, const std::vector<std::string>& positional
         if (command == "desc-templates") return cmd_desc_templates(option("--root"));
         if (option("--file").empty()) bad_args("desc-split needs --file <saved page>");
         return cmd_desc_split(option("--file"));
+    }
+    if (command == "mods") {
+        std::vector<long long> ids;
+        for (size_t i = 1; i < positional.size(); ++i) {
+            std::string token;
+            for (char c : positional[i] + ",") {
+                if (c != ',') { token += c; continue; }
+                if (token.empty()) continue;
+                if (!all_digits(token) || token.size() > 12) bad_args("mods: \"" + token + "\" isn't a mod id");
+                ids.push_back(std::stoll(token));
+                token.clear();
+            }
+        }
+        if (ids.empty()) bad_args("mods needs mod ids (mods 266,12604) or --list <file>");
+        return cmd_mods(game, ids, json::array());
+    }
+    if (command == "check-updates") {
+        std::string pairs_file = option("--pairs");
+        if (positional.size() > 2) bad_args("check-updates takes one patch mod (<mod> or <mod>:<file>)");
+        if (positional.size() == 2 && !pairs_file.empty()) bad_args("check-updates takes a patch mod or --pairs <file>, not both");
+        if (positional.size() == 1 && pairs_file.empty()) bad_args("check-updates needs a patch mod (<mod> or <mod>:<file>) or --pairs <file>");
+        PatchRef from_reqs;
+        std::vector<std::pair<long long, PatchRef>> pairs;
+        if (positional.size() == 2) {
+            if (!parse_patch_ref(positional[1], from_reqs)) bad_args("the patch must be a mod id, or a mod id and a file number as <mod>:<file>");
+        } else {
+            for (const auto& [line, tokens] : read_list(pairs_file)) {
+                PatchRef patch;
+                if (tokens.size() != 2 || !all_digits(tokens[0]) || tokens[0].size() > 12 || !parse_patch_ref(tokens[1], patch))
+                    bad_args(pairs_file + " line " + std::to_string(line) + ": expected <source mod> <patch mod>[:<file>]");
+                pairs.push_back({std::stoll(tokens[0]), patch});
+            }
+            if (pairs.empty()) bad_args(pairs_file + " has no pairs");
+        }
+        return cmd_check_updates(game, pairs, from_reqs);
     }
     bool lists_user = command == "list-mods";
     bool takes_file = spec.positional == 2;
@@ -2739,8 +2968,9 @@ json run_one(const CommandSpec& spec, const std::vector<std::string>& positional
     return cmd_upload_file(t, a);
 }
 
-// --list: one run per line, one JSON object per line on stdout.
-int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std::string, std::string>& options, const std::string& game) {
+// The values on each line of a list file: (line number, values). Values are separated by spaces, tabs, commas,
+// semicolons or |; quotes are dropped (so a quoted CSV reads too); # starts a comment; empty lines are left out.
+std::vector<std::pair<int, std::vector<std::string>>> read_list(const std::string& list_file) {
     std::string text = normalize_text(read_file(to_wide(list_file)));
     std::vector<std::pair<int, std::vector<std::string>>> items;
     int line_no = 0;
@@ -2753,18 +2983,49 @@ int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std
         ++line_no;
         size_t hash = line.find('#');
         if (hash != std::string::npos) line.erase(hash);
-        std::vector<std::string> args = {spec.name};
+        std::vector<std::string> values;
         std::string token;
         for (char c : line + " ") {
-            if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' || c == '"') {  // " so a quoted CSV reads too
-                if (!token.empty()) args.push_back(token);
+            if (c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' || c == '"') {
+                if (!token.empty()) values.push_back(token);
                 token.clear();
             } else {
                 token += c;
             }
         }
-        if (args.size() > 1) items.push_back({line_no, args});
+        if (!values.empty()) items.push_back({line_no, values});
         if (end == text.size()) break;
+    }
+    return items;
+}
+
+// mods --list: every id of the file in one batched run (50 per GraphQL call), not one run per line. A value that
+// isn't a mod id is listed under "invalid" with its line, and makes the exit code 1; the other ids are still looked up.
+int run_mods_list(const std::string& list_file, const std::string& game) {
+    std::vector<long long> ids;
+    json invalid = json::array();
+    for (const auto& [line, values] : read_list(list_file)) {
+        for (const auto& v : values) {
+            if (all_digits(v) && v.size() <= 12) ids.push_back(std::stoll(v));
+            else invalid.push_back({{"line", line}, {"value", v}, {"error", "not a mod id"}});
+        }
+    }
+    if (ids.empty() && invalid.empty()) bad_args(list_file + " has no items");
+    g_run.command = "mods";
+    json result = ids.empty() ? json{{"game", game}, {"requested", 0}, {"returned", 0}, {"not_found", json::array()}, {"invalid", invalid}, {"mods", json::array()}}
+                              : cmd_mods(game, ids, invalid);
+    print(result.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
+    if (!invalid.empty()) std::fprintf(stderr, "%zu values in %s aren't mod ids; see \"invalid\".\n", invalid.size(), list_file.c_str());
+    return invalid.empty() ? 0 : 1;
+}
+
+// --list: one run per line, one JSON object per line on stdout.
+int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std::string, std::string>& options, const std::string& game) {
+    std::vector<std::pair<int, std::vector<std::string>>> items;
+    for (auto& [line, values] : read_list(list_file)) {
+        std::vector<std::string> args = {spec.name};
+        args.insert(args.end(), values.begin(), values.end());
+        items.push_back({line, args});
     }
     if (items.empty()) bad_args(list_file + " has no items");
 
@@ -2805,7 +3066,7 @@ int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std
 
 int run(const std::vector<std::string>& args) {
     static const std::set<std::string> with_value = {"--root", "--projects-root", "--from-file", "--template", "--text", "--out","--game", "--dest", "--offset", "--file", "--backup-dir", "--name", "--file-version", "--replaces",
-                                                     "--category", "--note", "--changelog", "--list", "--interval", "--max-size", "--per"};
+                                                     "--category", "--note", "--changelog", "--list", "--interval", "--max-size", "--per", "--pairs"};
     static const std::set<std::string> flags = {"--force", "--dry-run", "--allow-html", "--set-mod-version", "--skip-existing", "--verbose",
                                                 "--rate", "--rates", "--limits", "--usage", "--plain", "--write", "--offline"};
     std::vector<std::string> positional;
@@ -2898,10 +3159,13 @@ int run(const std::vector<std::string>& args) {
     if (has("--list")) {
         if (!spec->listable) bad_args(command + " changes a mod page, so it doesn't run from --list");
         if (positional.size() > 1) bad_args("with --list, the items come from the file; give only the command");
+        if (command == "mods") return run_mods_list(options["--list"], game);
         return run_list(*spec, options["--list"], options, game);
     }
     json result = run_one(*spec, positional, options, game);
     print(result.dump(2, ' ', false, json::error_handler_t::replace) + "\n");
+    // check-updates: exit code 4 says a source changed after the patch (updates_found in the JSON says the same).
+    if (command == "check-updates" && result.value("updates_found", false)) return 4;
     return 0;
 }
 

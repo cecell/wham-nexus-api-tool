@@ -47,6 +47,8 @@ number. Without `--game` it comes from the `NEXUS_GAME_ID` environment variable,
 | `reqs <mod>` | the mods, external links and DLC this mod requires, and `has_requirements` | GraphQL |
 | `dependents <mod>` | the mods that require this mod | GraphQL |
 | `list-mods <user>` | the mods a user uploaded for the game, newest first | GraphQL |
+| `mods <mod>[,<mod>...]` | name, author, uploader, version, status and more for many mods at once; see [Many mods at once](#many-mods-at-once-mods) | GraphQL |
+| `check-updates <patch>` / `check-updates --pairs <file>` | which source mods have a file newer than your patch; see [Is my patch out of date?](#is-my-patch-out-of-date-check-updates) | GraphQL |
 | `save-desc <mod> --dest <path>` | saves the description page as a BBCode text file | v3 |
 | `set-desc <mod> --file <path>` | **replaces** the description page with a BBCode text file | v3 |
 | `upload-file <mod> --file <path> --name <label> --file-version <v>` | uploads an archive | v3 + an upload Cloudflare limits |
@@ -79,7 +81,8 @@ nexus-api-tool reqs --list mods.txt
 
 Each line of the file holds what the command takes: a mod id, a mod id and a file number, or a user name, separated by
 spaces or commas. `#` starts a comment. It works with the read and download commands: `desc`, `changelog`, `files`,
-`archived-files`, `file-note`, `contents`, `dl-file`, `reqs`, `dependents`, `list-mods` and `save-desc`. The output is one
+`archived-files`, `file-note`, `contents`, `dl-file`, `reqs`, `dependents`, `list-mods` and `save-desc` (`mods --list` is
+one batched run instead; see [Many mods at once](#many-mods-at-once-mods)). The output is one
 JSON object per line: `line`, `args`, `ok`, and `result` or `error`. A failed item doesn't stop the others; a rate limit
 does, so the run can be resumed from that line. Blank lines and comments are skipped. Any other line is an item, so a
 header line (`mod_id file_id`) or a line with a wrong value shows as a failed item with its `error`, and the run goes on.
@@ -93,6 +96,55 @@ by default and at most 200 (`--limit`), which is at most 4 API requests. The out
 `next_offset`; pass `--offset <next_offset>` to continue, and stop when it is `null`.
 
 The other read commands are a single request, except `dl-file`, which makes two plus the download.
+
+### Many mods at once: `mods`
+
+```
+nexus-api-tool mods 266,12604,3863
+nexus-api-tool mods --list mod_ids.txt
+```
+
+One GraphQL request per 50 mods (`legacyModsByDomain`), instead of one v1 request per mod with `desc`. Every request
+passes the number of ids as `count`: without it the API returns only its default page of 20 and drops the rest
+without saying so. If a response still says it holds more mods than it returned, the run stops with exit code 1 rather
+than report a short list.
+
+The output is one JSON object: `game`, `requested` (distinct ids), `returned`, `not_found` (ids GraphQL didn't return:
+a wrong id, a mod of another game, or a mod GraphQL won't show), and `mods`, in the order asked, each with `mod_id`,
+`name`, `author`, `uploader`, `uploader_id`, `version`, `status` (`published`, `hidden`, `removed`... as Nexus gives it),
+`adult`, `created`, `updated` and `summary`. The API has no language field for a mod, so there is none here. `not_found`
+doesn't change the exit code.
+
+`--list <file>` takes every id in the file (spaces, commas or lines between them, `#` comments) and still makes one
+request per 50. Unlike other commands' `--list`, it prints one object for the whole file. A value that isn't a mod id
+(a header line, say) is listed under `invalid` with its line, the other ids are still looked up, and the exit code is 1.
+
+### Is my patch out of date? `check-updates`
+
+```
+nexus-api-tool check-updates 123456            the mods that patch 123456 requires are the sources
+nexus-api-tool check-updates 123456:987654     the same, compared with that one file of the patch
+nexus-api-tool check-updates --pairs pairs.txt
+```
+
+For each source mod and patch, it finds the patch's newest file (or the named file) and lists the source's files
+uploaded after it, oldest first, with each one's `version`, `category`, `uploaded` and `changelog` (the file's changelog
+lines, or `null` when the author gave none; the pair then has `changelog_missing: true`). Removed files count on
+neither side; archived ones do, since a source version uploaded and then replaced after your patch still matters.
+
+`pairs.txt` has one pair per line, `<source mod> <patch mod>` or `<source mod> <patch mod>:<file#>`; `#` starts a
+comment. A line that isn't a pair stops the run with exit code 2 before any request. Without `--pairs`, the sources are
+the patch's own Nexus requirements (at most 200); external requirements and mods of another game are listed under
+`skipped`.
+
+The output has `checked`, `newer` (how many sources are newer), `failed`, `updates_found`, and `pairs`: per pair
+`source_mod_id`, `source_name`, `patch_mod_id`, `patch_name`, `patch_file_id`, `patch_file_version`, `patch_uploaded`,
+`ok`, `newer`, `source_version`, `source_updated` and `newer_files`. A pair that can't be checked (a mod GraphQL
+doesn't return is `not_found`, a patch file that doesn't exist) has `ok: false` and `error`.
+
+Exit codes: `0` no source is newer, `4` at least one is (`updates_found: true`), `1` a pair couldn't be checked (this
+wins over 4; the JSON is still printed), `2` bad arguments, `3` rate limited. It uses GraphQL only: one request for the
+requirements (without `--pairs`), one per 50 mods for names and versions, and one file list per patch and per source.
 
 ## Rate limits
 
@@ -246,7 +298,7 @@ real. For a value that really starts with `--`, write `--note=--value`.
 ## Exit codes
 
 `0` ok, `1` the request failed, `2` bad arguments, `3` rate limited (by Nexus Mods or Cloudflare; the error says which and
-how long to wait). Errors go to stderr, in plain words; a rate limit also prints `error`, `rate_limited_by` and
+how long to wait), `4` only from `check-updates`: a source mod has a file newer than the patch. Errors go to stderr, in plain words; a rate limit also prints `error`, `rate_limited_by` and
 `retry_after` as JSON on stdout.
 
 ## Building

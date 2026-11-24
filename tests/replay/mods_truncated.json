@@ -1,0 +1,3 @@
+{"rules": [
+{"method": "POST", "url": "https://api.nexusmods.com/v2/graphql", "body_match": "legacyModsByDomain", "body": {"data": {"legacyModsByDomain": {"totalCount": 3, "nodes": [{"modId": 1, "name": "A"}, {"modId": 2, "name": "B"}]}}}}
+]}
