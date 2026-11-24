@@ -1480,7 +1480,10 @@ json backup_description(const Target& t, const std::string& stored, const fs::pa
     return {{"bbcode", fs::absolute(bbcode).u8string()}, {"as_stored", fs::absolute(raw).u8string()}};
 }
 
-json cmd_set_desc(const Target& t, const std::string& file, std::string backup_dir, bool dry_run, bool allow_html) {
+// on_sent runs as soon as the PATCH has been accepted, before the read-back, so a caller can record what the page now
+// holds even when the read-back fails.
+json cmd_set_desc(const Target& t, const std::string& file, std::string backup_dir, bool dry_run, bool allow_html,
+                  const std::function<void()>& on_sent = nullptr) {
     fs::path input = to_wide(file);
     std::string raw_input = read_file(input);
     if (!valid_utf8(raw_input)) fail(file + " isn't valid UTF-8; save it as UTF-8 first");
@@ -1511,6 +1514,7 @@ json cmd_set_desc(const Target& t, const std::string& file, std::string backup_d
     json body = {{"description", text}};
     v3_call("PATCH", "/mods/" + text_of(mod, "id"), &body);
     out["changed"] = true;
+    if (on_sent) on_sent();
 
     std::string after = normalize_text(clean_text(text_of(v3_mod(t), "description")));
     out["verified"] = after == text;
@@ -2393,53 +2397,118 @@ json cmd_desc_diff(const Target& t, const std::string& root_opt, bool allow_html
     return out;
 }
 
+// "{{" in text taken from the page is literal, not a template expression.
+std::string escape_braces(std::string s) {
+    for (size_t at = 0; (at = s.find("{{", at)) != std::string::npos; at += 3) s.insert(at, "\\");
+    return s;
+}
+
+// A folder that doesn't exist yet: <base>, else <base>-2, -3...
+fs::path new_folder(const fs::path& base) {
+    fs::path p = base;
+    for (int n = 2; fs::exists(p); ++n) p = base.wstring() + L"-" + std::to_wstring(n);
+    fs::create_directories(p);
+    return p;
+}
+
 json cmd_desc_pull(const Target& t, const std::string& root_opt, bool write, bool force) {
     Project p = open_project(root_opt, t);
     std::string live = live_description(t);
     std::vector<DescPart> live_parts = split_description(live);
     Built b = build_description(p, t, true);
     json out = t.header();
-    out["parts"] = compare_parts(b.parts, live_parts);
+    json diff = compare_parts(b.parts, live_parts);
+    out["parts"] = diff;
     if (!write) {
         out["note"] = "nothing written; --write takes the page's version of every changed part into the project";
         return out;
     }
-    // A part whose file has template expressions would lose them; those are listed, not overwritten.
-    std::set<std::string> templated;
-    auto has_expr = [&](const std::string& file) {
-        fs::path f = p.file(file);
-        return fs::exists(f) && read_file(f).find("{{") != std::string::npos;
-    };
-    if (has_expr(p.page.value("preamble", std::string("preamble.bbcode")))) templated.insert("preamble");
+    // Only the parts that differ are taken. Every other part keeps its file and its page.json entry (title, file name,
+    // template expressions) exactly as it is.
+    std::set<std::string> take;
+    for (const auto& k : diff["changed"]) take.insert(k.get<std::string>());
+    for (const auto& k : diff["only_on_the_page"]) take.insert(k.get<std::string>());
+
+    // The project's page.json entry and file of every part.
+    std::map<std::string, json> entries;
+    std::map<std::string, std::string> files;
+    files["preamble"] = p.page.value("preamble", std::string("preamble.bbcode"));
     for (const auto& s : p.page["sections"]) {
         std::string id = s.value("id", std::string());
-        if (has_expr(s.value("file", section_file_name(id, "")))) templated.insert(id);
-        for (const auto& ss : s.value("subsections", json::array()))
-            if (has_expr(ss.value("file", section_file_name(id, ss.value("id", std::string()))))) templated.insert(id + "." + ss.value("id", std::string()));
+        json entry = s;
+        entry.erase("subsections");
+        entries[id] = entry;
+        files[id] = s.value("file", section_file_name(id, ""));
+        for (const auto& ss : s.value("subsections", json::array())) {
+            std::string key = id + "." + ss.value("id", std::string());
+            entries[key] = ss;
+            files[key] = ss.value("file", section_file_name(id, ss.value("id", std::string())));
+        }
     }
+    std::map<std::string, const DescPart*> built;
+    for (const auto& part : b.parts) built[part.key()] = &part;
+
+    // A part whose file, title or heading has template expressions would lose them; those are listed, not overwritten.
+    auto templated = [&](const std::string& key) {
+        auto f = files.find(key);
+        if (f != files.end() && fs::exists(p.file(f->second)) && read_file(p.file(f->second)).find("{{") != std::string::npos) return true;
+        auto e = entries.find(key);
+        return e != entries.end() && (e->second.value("title", std::string()).find("{{") != std::string::npos ||
+                                      e->second.value("heading", std::string()).find("{{") != std::string::npos);
+    };
     json kept = json::array();
-    if (!force) {
-        for (auto& part : live_parts) {
-            if (!templated.count(part.key())) continue;
-            auto mine = std::find_if(b.parts.begin(), b.parts.end(), [&](const DescPart& x) { return x.key() == part.key(); });
-            if (mine != b.parts.end() && normalize_text(mine->body) != normalize_text(part.body)) kept.push_back(part.key());
+    if (!force)
+        for (const auto& key : take)
+            if (built.count(key) && templated(key)) kept.push_back(key);
+    if (!kept.empty()) {
+        out["not_written"] = kept;
+        fail("these parts changed on the page but their files use template expressions, which taking the page's text would remove: " +
+             kept.dump() + ". Copy the change into the file by hand, or use --force to take the page's text anyway");
+    }
+
+    std::vector<std::pair<std::string, std::string>> writes;  // file, text
+    json sections = json::array();
+    for (const auto& part : live_parts) {
+        std::string key = part.key();
+        if (part.id.empty()) {
+            if (take.count(key)) {
+                writes.push_back({files[key], escape_braces(part.body)});
+                p.page["preamble"] = files[key];
+            }
+            continue;
         }
-        if (!kept.empty()) {
-            out["not_written"] = kept;
-            fail("these parts changed on the page but their files use template expressions, which taking the page's text would remove: " +
-                 kept.dump() + ". Copy the change into the file by hand, or use --force to take the page's text anyway");
+        bool known = entries.count(key) > 0;
+        json entry = known ? entries[key] : json{{"id", part.sub.empty() ? part.id : part.sub}};
+        if (take.count(key)) {
+            std::string file = known ? files[key] : section_file_name(part.id, part.sub);
+            if (!known) entry["file"] = file;
+            if (!known || built[key]->heading != part.heading) entry["heading"] = escape_braces(part.heading);
+            writes.push_back({file, escape_braces(part.body)});
+        }
+        if (part.sub.empty()) {
+            sections.push_back(entry);
+        } else {
+            if (!sections.back().contains("subsections")) sections.back()["subsections"] = json::array();
+            sections.back()["subsections"].push_back(entry);
         }
     }
-    json vars = p.page.value("vars", json::object());
-    json tmpl = p.page.value("template", json(nullptr));
-    json heading = p.page.value("heading", json::object());
-    write_parts(p, live_parts);
-    p.page["vars"] = vars;
-    if (!tmpl.is_null()) p.page["template"] = tmpl;
-    p.page["heading"] = heading;
-    save_page_json(p);
+    p.page["sections"] = sections;
+
+    // Everything about to be overwritten is copied first.
+    json written = json::array();
+    for (const auto& key : take) written.push_back(key);
+    out["written"] = written;
+    out["dropped_from_page_json"] = diff["only_in_the_project"];
+    if (!take.empty() || !diff["only_in_the_project"].empty()) {
+        fs::path backup = new_folder(p.dir / L"backups" / to_wide("pull-" + utc_stamp()));
+        fs::copy_file(p.dir / L"page.json", backup / L"page.json");
+        for (const auto& w : writes)
+            if (fs::exists(p.file(w.first))) fs::copy_file(p.file(w.first), backup / to_wide(w.first));
+        out["backup"] = fs::absolute(backup).u8string();
+        for (const auto& w : writes) write_file(p.file(w.first), w.second);
+        save_page_json(p);
+    }
     write_file(snapshot_path(p), live + "\n");
-    out["written"] = true;
     return out;
 }
 
@@ -2462,8 +2531,11 @@ json cmd_desc_push(const Target& t, const std::string& root_opt, bool dry_run, b
                  "or use --force to replace them");
         }
     }
-    json result = cmd_set_desc(t, built.u8string(), (p.dir / L"backups").u8string(), dry_run, allow_html);
-    if (!dry_run) write_file(snap, b.text + "\n");
+    // The snapshot is what the page holds after a push. It is written as soon as the PATCH is accepted, so a failed
+    // read-back doesn't leave the project refusing every later push over the tool's own change.
+    auto record = [&] { write_file(snap, b.text + "\n"); };
+    json result = cmd_set_desc(t, built.u8string(), (p.dir / L"backups").u8string(), dry_run, allow_html, record);
+    if (!dry_run) record();
     out["push"] = result;
     out["parts"] = parts_summary(b.parts);
     if (!b.warnings.empty()) out["warnings"] = b.warnings;

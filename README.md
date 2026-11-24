@@ -208,9 +208,12 @@ nexus-api-tool desc-push 12345                  replaces the page
 
 `desc-build` checks that there is no HTML, warns about BBCode tags that don't pair up, and checks that the built page
 splits back into the same parts. `desc-push` keeps a copy of what it pushed; if the page has been edited on the site
-since, the push is refused and lists the changed parts. `desc-pull --write` takes the site's version into the
-project (a part whose file uses template expressions is not overwritten unless you add `--force`); `--force` on
-`desc-push` replaces the site's edits instead. `desc-split --file <page>` shows how a saved page splits.
+since, the push is refused and lists the changed parts. That copy is written as soon as the site accepts the new text,
+so a failed read-back afterwards doesn't block the next push. `desc-pull --write` takes the site's version of the
+parts that changed there into the project: only those files and their page.json entries are written, every other part
+keeps its file, title and template expressions, and what is overwritten is copied to `backups\pull-<time>\` first. A
+changed part whose file, title or heading uses template expressions is not overwritten unless you add `--force`;
+`--force` on `desc-push` replaces the site's edits instead. `desc-split --file <page>` shows how a saved page splits.
 
 ### Uploading files
 

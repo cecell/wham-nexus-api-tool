@@ -1,0 +1,4 @@
+{"rules": [
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/games/skyrimspecialedition/mods/3", "body": {"data": {"id": "mod-uuid-3", "name": "Test Mod",
+   "description": "[center][b]Test Mod[/b] - A test[/center]\n[url=#nat-s-intro][/url][size=5][b]About Test Mod[/b][/size]\nTest Mod does things. Mod id 3.\n[url=#nat-ss-intro-install][/url][size=4][b]Installation[/b][/size]\nInstall with Vortex or MO2.\n[url=#nat-s-credits][/url][size=5][b]Credits[/b][/size]\nThanks to the testers.\nOpen permissions."}}}
+]}

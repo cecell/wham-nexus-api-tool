@@ -1,0 +1,6 @@
+{"rules": [
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/games/skyrimspecialedition/mods/3", "times": 2,
+   "body": {"data": {"id": "mod-uuid-3", "name": "Test Mod", "description": "Old text"}}},
+  {"method": "PATCH", "url": "https://api.nexusmods.com/v3/mods/mod-uuid-3", "status": 200, "body": {"data": {"id": "mod-uuid-3"}}},
+  {"method": "GET", "url": "https://api.nexusmods.com/v3/games/skyrimspecialedition/mods/3", "status": 503, "body": {"message": "maintenance"}}
+]}

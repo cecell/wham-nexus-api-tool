@@ -178,3 +178,27 @@ nat_test(upload_changelog_throttled EXIT 3 REPLAY ${TESTS}/replay/upload_changel
          OUT "\"uploaded\": true.*\"rate_limited_by\": \"Cloudflare\".*\"retry_after\": 77" ERR "WAS uploaded")
 nat_test(upload_create_fails EXIT 1 REPLAY ${TESTS}/replay/upload_create_fails.json ARGS ${UPLOAD_ARGS}
          OUT "\"uploaded\": false.*\"upload_id\": \"up-1\"" ERR "up-1.*no file was created")
+
+# I1: desc-pull --write takes only the parts that changed on the page, keeps template expressions, titles and file
+# names in the other parts, and backs up what it overwrites.
+set(PULL_ROOT ${TEST_WORK}/pull_root)
+set(PULL_PROJECT ${PULL_ROOT}/skyrimspecialedition/3)
+nat_test(desc_pull_keeps_templates REPLAY ${TESTS}/replay/pull_install_changed.json
+         COPY "${TESTS}/desc_root=>${PULL_ROOT}" PRE desc-new 3 --root ${PULL_ROOT} --template basic --offline --force
+         ARGS desc-pull 3 --root ${PULL_ROOT} --write --interval 0
+         OUT "\"written\": .*\"intro.install\".*\"backup\""
+         FILE_MATCH "${PULL_PROJECT}/intro.install.bbcode=>Vortex or MO2" "${PULL_PROJECT}/preamble.bbcode=>{{name}}.* - {{tagline}}"
+                    "${PULL_PROJECT}/intro.bbcode=>{{name}} does things" "${PULL_PROJECT}/credits.bbcode=>{{> credits}}"
+                    "${PULL_PROJECT}/page.json=>About {{name}}" "${PULL_PROJECT}/.nat/last_pushed.bbcode=>Vortex or MO2")
+nat_test(desc_pull_templated_refused EXIT 1 ERR "template expressions.*credits" REPLAY ${TESTS}/replay/pull_credits_changed.json
+         COPY "${TESTS}/desc_root=>${TEST_WORK}/pull_root2" PRE desc-new 3 --root ${TEST_WORK}/pull_root2 --template basic --offline --force
+         ARGS desc-pull 3 --root ${TEST_WORK}/pull_root2 --write --interval 0
+         FILE_MATCH "${TEST_WORK}/pull_root2/skyrimspecialedition/3/credits.bbcode=>{{> credits}}")
+# M4: a failed read-back after the PATCH still records what was pushed, so the next push isn't refused.
+set(PUSH_ROOT ${TEST_WORK}/push_root)
+nat_test(desc_push_readback_fails EXIT 1 ERR "maintenance" REPLAY ${TESTS}/replay/push_readback_fails.json
+         COPY "${TESTS}/desc_root=>${PUSH_ROOT}" "${TESTS}/fixtures/old_text_snapshot.bbcode=>${PUSH_ROOT}/skyrimspecialedition/3/.nat/last_pushed.bbcode"
+         PRE desc-new 3 --root ${PUSH_ROOT} --template basic --offline --force
+         ARGS desc-push 3 --root ${PUSH_ROOT} --interval 0
+         FILE_MATCH "${PUSH_ROOT}/skyrimspecialedition/3/.nat/last_pushed.bbcode=>Test Mod does things"
+                    "${TEST_DATA}/desc_push_readback_fails/replay-requests.jsonl=>PATCH")
