@@ -274,7 +274,8 @@ bool valid_utf8(const std::string& s);
 
 // Tests: NEXUS_API_TOOL_REPLAY=<file.json> answers every request from that file and never opens a connection.
 // The file holds {"rules": [{"method", "url" (without its query string), "status", "headers", "body" (text or JSON),
-// "times" (optional: how many requests the rule answers)}]}; the first rule that matches and isn't used up answers.
+// "body_file" (a file beside the replay file, instead of "body"), "times" (optional: how many requests the rule answers)}]};
+// the first rule that matches and isn't used up answers.
 // A request no rule matches fails. Every request is appended to replay-requests.jsonl in the data folder.
 bool replay_on() { return !env_text(L"NEXUS_API_TOOL_REPLAY").empty(); }
 
@@ -308,7 +309,10 @@ Http replay_send(const std::string& method, const std::string& url, const std::s
         result.status = r.value("status", 200);
         if (r.contains("headers"))
             for (auto& [k, v] : r["headers"].items()) result.headers[lower(k)] = v.get<std::string>();
-        std::string text = !r.contains("body") ? std::string() : r["body"].is_string() ? r["body"].get<std::string>() : r["body"].dump();
+        std::string text = r.contains("body_file") ? read_file(fs::u8path(env_text(L"NEXUS_API_TOOL_REPLAY")).parent_path() / fs::u8path(r["body_file"].get<std::string>()))
+                           : !r.contains("body")      ? std::string()
+                           : r["body"].is_string()    ? r["body"].get<std::string>()
+                                                      : r["body"].dump();
         if (result.status >= 200 && result.status < 300) {
             if (!text.empty()) sink(text.data(), text.size());
         } else {
