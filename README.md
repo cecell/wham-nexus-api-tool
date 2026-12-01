@@ -48,6 +48,8 @@ number. Without `--game` it comes from the `NEXUS_GAME_ID` environment variable,
 | `dependents <mod>` | the mods that require this mod | GraphQL |
 | `list-mods <user>` | the mods a user uploaded for the game, newest first | GraphQL |
 | `mods <mod>[,<mod>...]` | name, author, uploader, version, status and more for many mods at once; see [Many mods at once](#many-mods-at-once-mods) | GraphQL |
+| `updated-since <date>` | every mod of the game updated after a date (`--until <date>` for a window); see [What changed since a date?](#what-changed-since-a-date-updated-since) | GraphQL |
+| `search-files --ext .esp` | every archive file on Nexus with that extension or exact file name, in a range of mods; see [Which mods ship a file?](#which-mods-ship-a-file-search-files) | GraphQL |
 | `check-updates <patch>` / `check-updates --pairs <file>` | which source mods have a file newer than your patch; see [Is my patch out of date?](#is-my-patch-out-of-date-check-updates) | GraphQL |
 | `save-desc <mod> --dest <path>` | saves the description page as a BBCode text file | v3 |
 | `set-desc <mod> --file <path>` | **replaces** the description page with a BBCode text file | v3 |
@@ -118,6 +120,50 @@ doesn't change the exit code.
 `--list <file>` takes every id in the file (spaces, commas or lines between them, `#` comments) and still makes one
 request per 50. Unlike other commands' `--list`, it prints one object for the whole file. A value that isn't a mod id
 (a header line, say) is listed under `invalid` with its line, the other ids are still looked up, and the exit code is 1.
+
+### Which mods ship a file? `search-files`
+
+```
+nexus-api-tool search-files --name Telengard.esp
+nexus-api-tool search-files --ext .esp --mod-range 12688-12688
+nexus-api-tool search-files --name AHZmoreHUD.esp --max-results 5000
+```
+
+Searches Nexus's index of archive contents: the files inside every uploaded archive. `--ext` takes an extension
+(`.esp`, `esp`) and `--name` an exact file name, without its folder (`AHZmoreHUD.esp`; upper or lower case doesn't
+matter); at least one of them is needed. The API's wildcard filter doesn't match `*` or `?` patterns (tested
+2026-12-01: every pattern returns nothing), so give the whole name.
+`--mod-range A-B` limits it to mods A to B (default: all). It returns at most 1,000 files unless `--max-results` says
+otherwise (1 to 10,000).
+
+One GraphQL request per 80 files. The index only serves the first 10,000 results of one search, so a range with more
+is split in halves until each part fits (one more request per split). The output is one JSON object: `game`,
+`extension`, `name`, `mod_range`, `total`, `returned`, `truncated` (with a `note` when `--max-results` stopped it),
+and `files`, each with `mod_id`, `file_id`, `path` (inside the archive) and `size`. Files of archives that Nexus hasn't
+indexed yet aren't found. It doesn't run from `--list`.
+
+### What changed since a date? `updated-since`
+
+```
+nexus-api-tool updated-since 2026-10-11
+nexus-api-tool updated-since 2026-11-30T00:00:00 --until 2026-11-30T06:00:00 --game skyrim
+nexus-api-tool updated-since 1796083200 --max-results 500
+```
+
+Every mod of the game whose page was updated after the date, and at or before `--until` when given, oldest update
+first. A date is `2026-10-11` (midnight), `2026-10-11T10:04:39` (a trailing `Z` is fine) or Unix seconds, always UTC.
+"Updated" is Nexus's `updatedAt`: a new file, an edited page or a changed status all count. Useful for bringing a
+local mirror of Nexus data up to date.
+
+One GraphQL request per 80 mods (the most the API returns in one page), plus one for the total. The pages are cut by
+time, not only by offset: each one starts at the last update time already seen and repeats are dropped, so a mod that
+gets updated while the run pages can't push another out of view. It returns at most 100,000 mods unless
+`--max-results` says otherwise (1 to 1,000,000).
+
+The output is one JSON object: `game`, `since`, `until`, `total` (what the API counted when the run started),
+`returned`, `truncated` (with a `note` when `--max-results` stopped it), and `mods`, each with `mod_id`, `name`,
+`version`, `author`, `uploader`, `status`, `adult`, `created` and `updated`. `returned` can differ a little from
+`total` when mods are updated during the run. It doesn't run from `--list`.
 
 ### Is my patch out of date? `check-updates`
 

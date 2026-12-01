@@ -73,6 +73,9 @@ COMMANDS                                                                        
                                       Needs a Premium account. --force replaces an existing file,
                                       --skip-existing leaves it, --max-size <size> skips bigger files
   reqs <mod>                          what this mod requires                              GraphQL
+  search-files --ext .esp [--mod-range A-B] [--name <file name>] [--max-results n]      GraphQL
+                                      every archive file with that extension or exact name,
+                                      in mods A to B. 1,000 results by default (--max-results, up to 10,000)
   dependents <mod>                    the mods that require this mod                      GraphQL
   list-mods <user>                    the mods a user uploaded, newest first              GraphQL
                                       reqs, dependents and list-mods return 50 entries by default,
@@ -81,6 +84,11 @@ COMMANDS                                                                        
                                       created, updated and summary of many mods, 50 per request;
                                       ids GraphQL doesn't return are listed in not_found.
                                       --list <file> takes the ids from a file (one batched run)
+  updated-since <date> [--until <date>] [--max-results n]                                  GraphQL
+                                      every mod of the game updated after <date> (and up to --until),
+                                      oldest update first: id, name, version, author, uploader, status,
+                                      adult flag, created, updated. A date is 2026-10-11, 2026-10-11T10:04:39
+                                      (UTC) or Unix seconds. 100,000 results by default
   check-updates <patch>[:<file#>]     which mods the patch requires have a file newer     GraphQL
                                       than the patch's newest file (or <file#>), with each
                                       newer file's version and changelog. Exit code 4 if any
@@ -1928,6 +1936,140 @@ json cmd_check_updates(const std::string& game, std::vector<std::pair<long long,
 }
 
 
+// ---------------------------------------------------------------- search-files
+
+// Every archive file whose contents match, from GraphQL's file-contents index. The index only serves the first
+// 10,000 results of one query, so a mod-id range with more is split in halves until each part fits; pages are 80.
+json cmd_search_files(const std::string& game, const std::string& ext, long long lo, long long hi, const std::string& name, long long max_results) {
+    long long game_id = std::stoll(game_number(game));
+    auto filter_for = [&](long long a, long long b) {
+        json f = {{"gameId", json::array({{{"value", game_id}, {"op", "EQUALS"}}})},
+                  {"modId", json::array({{{"value", a}, {"op", "GTE"}}, {{"value", b}, {"op", "LTE"}}})}};
+        if (!ext.empty()) f["fileExtensionExact"] = json::array({{{"value", ext}, {"op", "EQUALS"}}});
+        if (!name.empty()) f["fileNameWildcard"] = json::array({{{"value", name}, {"op", "WILDCARD"}}});
+        return f;
+    };
+    const std::string query = "query($f:ModFileContentSearchFilter,$o:Int,$c:Int){modFileContents(filter:$f,offset:$o,count:$c){totalCount nodes{modId fileId filePath fileSize}}}";
+    auto total_of = [&](long long a, long long b) { return graphql(query, {{"f", filter_for(a, b)}, {"o", 0}, {"c", 1}})["modFileContents"]["totalCount"].get<long long>(); };
+
+    std::vector<std::pair<long long, long long>> todo = {{lo, hi}}, parts;
+    long long total = 0;
+    while (!todo.empty()) {
+        auto [a, b] = todo.back();
+        todo.pop_back();
+        long long n = total_of(a, b);
+        if (n == 0) continue;
+        if (n > 10000 && b > a) {
+            long long mid = a + (b - a) / 2;
+            todo.push_back({mid + 1, b});
+            todo.push_back({a, mid});
+            continue;
+        }
+        if (n > 10000) fail("mod " + std::to_string(a) + " alone has more than 10,000 matching files; narrow the search with --name.");
+        parts.push_back({a, b});
+        total += n;
+    }
+    std::sort(parts.begin(), parts.end());
+
+    json rows = json::array();
+    bool truncated = false;
+    for (const auto& [a, b] : parts) {
+        int offset = 0;
+        for (;;) {
+            if (static_cast<long long>(rows.size()) >= max_results) { truncated = true; break; }
+            json page = graphql(query, {{"f", filter_for(a, b)}, {"o", offset}, {"c", 80}})["modFileContents"];
+            for (const auto& n : page["nodes"]) {
+                if (static_cast<long long>(rows.size()) >= max_results) { truncated = true; break; }
+                std::string bytes = text_of(n, "fileSize");
+                rows.push_back({{"mod_id", id_number(n["modId"])}, {"file_id", id_number(n["fileId"])}, {"path", value_of(n, "filePath")},
+                                {"size", bytes.empty() ? json(nullptr) : json(std::stoll(bytes))}});
+            }
+            offset += static_cast<int>(page["nodes"].size());
+            if (truncated || page["nodes"].empty() || offset >= page["totalCount"].get<int>()) break;
+        }
+        if (truncated) break;
+    }
+    return {{"game", game}, {"extension", ext.empty() ? json(nullptr) : json(ext)}, {"name", name.empty() ? json(nullptr) : json(name)},
+            {"mod_range", json::array({lo, hi})}, {"total", total}, {"returned", rows.size()}, {"truncated", truncated},
+            {"note", truncated ? json("stopped at --max-results; narrow --mod-range or raise --max-results") : json(nullptr)}, {"files", rows}};
+}
+
+// ---------------------------------------------------------------- updated-since
+
+// "2026-10-11", "2026-10-11T10:04:39" (a trailing Z or fraction is fine; always UTC) or Unix seconds -> Unix seconds.
+long long parse_when(const std::string& s, const char* what) {
+    if (!s.empty() && all_digits(s) && s.size() <= 12) return std::stoll(s);
+    std::tm tm{};
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    int n = std::sscanf(s.c_str(), "%4d-%2d-%2d%*1[T ]%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &se);
+    if (n != 3 && n != 6) bad_args(std::string(what) + " must be a date (2026-10-11), a date and time (2026-10-11T10:04:39, UTC) or Unix seconds");
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) bad_args(std::string(what) + ": \"" + s + "\" isn't a valid date");
+    tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d; tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = se;
+    return static_cast<long long>(_mkgmtime(&tm));
+}
+
+std::string iso_utc(long long t) {
+    std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tm{};
+    gmtime_s(&tm, &tt);
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+// Every mod of the game whose page was updated after <since> (and at or before --until), oldest update first.
+// Paged by time, not only by offset: each page starts at the last update time seen (GTE) and repeats are dropped,
+// so a mod updated while the run pages can't push another one out of view. 80 mods a page (the API's most).
+json cmd_updated_since(const std::string& game, long long since, long long until, long long max_results) {
+    const std::string query =
+        "query($f:ModsFilter,$o:Int,$c:Int){mods(filter:$f,offset:$o,count:$c,sort:[{updatedAt:{direction:ASC}}]){totalCount "
+        "nodes{modId name version author uploader{name} status adultContent createdAt updatedAt}}}";
+    auto filter_for = [&](long long from, const char* op) {
+        json upd = json::array({{{"value", std::to_string(from)}, {"op", op}}});
+        if (until > 0) upd.push_back({{"value", std::to_string(until)}, {"op", "LTE"}});
+        return json{{"gameDomainName", json::array({{{"value", game}, {"op", "EQUALS"}}})}, {"updatedAt", upd}};
+    };
+    long long total = graphql(query, {{"f", filter_for(since, "GT")}, {"o", 0}, {"c", 1}})["mods"]["totalCount"].get<long long>();
+    json rows = json::array();
+    std::set<long long> seen;
+    bool truncated = false;
+    long long from = since;
+    const char* op = "GT";
+    int offset = 0;
+    for (;;) {
+        json page = graphql(query, {{"f", filter_for(from, op)}, {"o", offset}, {"c", 80}})["mods"];
+        const json& nodes = page["nodes"];
+        if (nodes.empty()) break;
+        size_t fresh = 0;
+        std::string last;
+        for (const auto& n : nodes) {
+            last = text_of(n, "updatedAt");
+            long long id = id_number(n["modId"]);
+            if (!seen.insert(id).second) continue;
+            ++fresh;
+            if (static_cast<long long>(rows.size()) >= max_results) { truncated = true; break; }
+            json uploader = n.contains("uploader") && n["uploader"].is_object() ? n["uploader"] : json::object();
+            rows.push_back({{"mod_id", id}, {"name", value_of(n, "name")}, {"version", value_of(n, "version")},
+                            {"author", value_of(n, "author")}, {"uploader", value_of(uploader, "name")},
+                            {"status", value_of(n, "status")}, {"adult", value_of(n, "adultContent")},
+                            {"created", value_of(n, "createdAt")}, {"updated", value_of(n, "updatedAt")}});
+        }
+        if (truncated || static_cast<int>(nodes.size()) < 80) break;
+        long long next = last.empty() ? from : parse_when(last, "updatedAt");
+        if (fresh == 0 || next == from) {
+            offset += static_cast<int>(nodes.size());           // a whole page at one second: step through it
+        } else {
+            from = next;
+            op = "GTE";
+            offset = 0;
+        }
+    }
+    return {{"game", game}, {"since", iso_utc(since)}, {"until", until > 0 ? json(iso_utc(until)) : json(nullptr)},
+            {"total", total}, {"returned", rows.size()}, {"truncated", truncated},
+            {"note", truncated ? json("stopped at --max-results; raise it or narrow the dates with --until") : json(nullptr)},
+            {"mods", rows}};
+}
+
 // ---------------------------------------------------------------- usage report and --help --verbose
 
 struct CallCost {
@@ -1949,6 +2091,8 @@ const std::vector<CallCost>& call_costs() {
         {"dependents", 0, 1, 0, 0, 0, "+1 GraphQL per 50 entries"},
         {"list-mods", 0, 2, 0, 0, 0, "+1 GraphQL per 50 mods"},
         {"mods", 0, 1, 0, 0, 0, "+1 GraphQL per 50 mods"},
+        {"search-files", 0, 2, 0, 0, 0, "+1 GraphQL per 80 results, +1 per range split over 10,000 results"},
+        {"updated-since", 0, 2, 0, 0, 0, "+1 GraphQL per 80 mods"},
         {"check-updates", 0, 4, 0, 0, 0, "for one source: +1 GraphQL per further source or patch, +1 per 50 mods; --pairs saves 1"},
         {"save-desc", 0, 0, 1, 0, 0, ""},
         {"set-desc", 0, 0, 3, 0, 0, "1 with --dry-run"},
@@ -2811,6 +2955,8 @@ const std::vector<CommandSpec>& command_specs() {
         {"contents", 2, {}, true},
         {"reqs", 1, paged, true},
         {"mods", 1, {}, true},
+        {"search-files", 0, {"--ext", "--mod-range", "--name", "--max-results"}, false},
+        {"updated-since", 1, {"--until", "--max-results"}, false},
         {"check-updates", 1, {"--pairs"}, false},
         {"dependents", 1, paged, true},
         {"list-mods", 1, paged, true},
@@ -2867,6 +3013,42 @@ json run_one(const CommandSpec& spec, const std::vector<std::string>& positional
         if (command == "desc-templates") return cmd_desc_templates(option("--root"));
         if (option("--file").empty()) bad_args("desc-split needs --file <saved page>");
         return cmd_desc_split(option("--file"));
+    }
+    if (command == "search-files") {
+        if (positional.size() != 1) bad_args("search-files takes no mod id; use --mod-range A-B");
+        long long lo = 1, hi = 999999;
+        std::string range = option("--mod-range");
+        if (!range.empty()) {
+            size_t dash = range.find('-');
+            if (dash == std::string::npos || !all_digits(range.substr(0, dash)) || !all_digits(range.substr(dash + 1)))
+                bad_args("--mod-range must look like 1000-2000");
+            lo = std::stoll(range.substr(0, dash));
+            hi = std::stoll(range.substr(dash + 1));
+            if (lo > hi) bad_args("--mod-range must go from the lower id to the higher");
+        }
+        std::string ext = option("--ext");
+        if (!ext.empty() && ext[0] != '.') ext = "." + ext;
+        long long max_results = 1000;   // user 2026-12-01: 1,000 by default
+        if (has("--max-results")) {
+            if (!all_digits(option("--max-results"))) bad_args("--max-results must be a number");
+            max_results = std::stoll(option("--max-results"));
+            if (max_results < 1 || max_results > 10000) bad_args("--max-results must be 1 to 10,000");  // user 2026-12-01: at most 10,000
+        }
+        if (ext.empty() && !has("--name")) bad_args("search-files needs --ext or --name");
+        return cmd_search_files(game, lower(ext), lo, hi, option("--name"), max_results);
+    }
+    if (command == "updated-since") {
+        if (positional.size() != 2) bad_args("updated-since takes one date: updated-since 2026-10-11");
+        long long since = parse_when(positional[1], "the date");
+        long long until = has("--until") ? parse_when(option("--until"), "--until") : 0;
+        if (until > 0 && until <= since) bad_args("--until must be later than the date");
+        long long max_results = 100000;
+        if (has("--max-results")) {
+            if (!all_digits(option("--max-results"))) bad_args("--max-results must be a number");
+            max_results = std::stoll(option("--max-results"));
+            if (max_results < 1 || max_results > 1000000) bad_args("--max-results must be 1 to 1,000,000");
+        }
+        return cmd_updated_since(game, since, until, max_results);
     }
     if (command == "mods") {
         std::vector<long long> ids;
@@ -3066,7 +3248,7 @@ int run_list(const CommandSpec& spec, const std::string& list_file, std::map<std
 
 int run(const std::vector<std::string>& args) {
     static const std::set<std::string> with_value = {"--root", "--projects-root", "--from-file", "--template", "--text", "--out","--game", "--dest", "--offset", "--file", "--backup-dir", "--name", "--file-version", "--replaces",
-                                                     "--category", "--note", "--changelog", "--list", "--interval", "--max-size", "--per", "--pairs"};
+                                                     "--category", "--note", "--changelog", "--list", "--interval", "--max-size", "--per", "--pairs", "--max-results", "--until", "--ext", "--mod-range"};
     static const std::set<std::string> flags = {"--force", "--dry-run", "--allow-html", "--set-mod-version", "--skip-existing", "--verbose",
                                                 "--rate", "--rates", "--limits", "--usage", "--plain", "--write", "--offline"};
     std::vector<std::string> positional;
@@ -3157,7 +3339,10 @@ int run(const std::vector<std::string>& args) {
     std::string game = game_text.empty() ? std::string(kDefaultGame) : resolve_game(game_text, where);
 
     if (has("--list")) {
-        if (!spec->listable) bad_args(command + " changes a mod page, so it doesn't run from --list");
+        if (!spec->listable) {
+            static const std::set<std::string> page_changers = {"set-desc", "upload-file", "desc-push"};
+            bad_args(command + (page_changers.count(command) ? " changes a mod page, so it" : "") + " doesn't run from --list");
+        }
         if (positional.size() > 1) bad_args("with --list, the items come from the file; give only the command");
         if (command == "mods") return run_mods_list(options["--list"], game);
         return run_list(*spec, options["--list"], options, game);

@@ -5,7 +5,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
 
 # The one place for the version: the exe and the release workflow both read it from here.
-project(nexus_api_tool VERSION 0.5.1 LANGUAGES CXX)
+project(nexus_api_tool VERSION 0.5.2 LANGUAGES CXX)
 
 find_package(nlohmann_json CONFIG REQUIRED)
 
@@ -129,9 +129,8 @@ set_tests_properties(desc_set_unknown PROPERTIES DEPENDS desc_new)
 nat_test(desc_new_needs_template EXIT 2 ERR "desc-new needs --template" ARGS desc-new 5 --root .)
 nat_test(desc_set_needs_text EXIT 2 ERR "desc-set takes --file <path> or --text <text>" ARGS desc-set 5 intro --root .)
 
-# This copy has no permissions or search-files command: both must stay unknown commands.
+# This copy has no permissions command: it must stay an unknown command.
 nat_test(no_permissions_command EXIT 2 OUT_EMPTY ERR "unknown command permissions" ARGS permissions 1)
-nat_test(no_search_files_command EXIT 2 OUT_EMPTY ERR "unknown command search-files" ARGS search-files)
 
 # C1: an option that takes a value never takes the next --option as its value, and an empty value is refused.
 # Nothing may be sent: the data folder must have no replay-requests.jsonl afterwards.
@@ -263,6 +262,19 @@ nat_test(check_updates_bad_line EXIT 2 OUT_EMPTY ERR "pairs_bad_line.txt line 2:
          ARGS check-updates --pairs ${FIX}/pairs_bad_line.txt FILE_ABSENT ${TEST_DATA}/check_updates_bad_line/${GQL_LOG})
 nat_test(help_new_commands OUT "mods <mod>.*check-updates --pairs.*4 check-updates" ARGS --help)
 nat_test(check_updates_not_listable EXIT 2 ERR "doesn't run from --list" ARGS check-updates --list ${FIX}/pairs_mixed.txt)
+# search-files (in both copies since 2026-12-01): the argument checks (no network)
+nat_test(search_needs_filter EXIT 2 ERR "search-files needs --ext or --name" ARGS search-files)
+nat_test(search_bad_range EXIT 2 ERR "--mod-range must look like 1000-2000" ARGS search-files --ext esp --mod-range 5)
+nat_test(search_max_results EXIT 2 ERR "--max-results must be 1 to 10,000" ARGS search-files --ext esp --max-results 10001)
+nat_test(search_help_default OUT "1,000 results by default" ARGS --help)
+# updated-since: the argument checks (no network)
+nat_test(updated_since_help OUT "updated-since <date>" ARGS --help)
+nat_test(updated_since_needs_date EXIT 2 ERR "takes one date" ARGS updated-since)
+nat_test(updated_since_bad_date EXIT 2 ERR "must be a date" ARGS updated-since nope)
+nat_test(updated_since_bad_month EXIT 2 ERR "isn't a valid date" ARGS updated-since 2026-13-01)
+nat_test(updated_since_until_order EXIT 2 ERR "--until must be later" ARGS updated-since 2026-10-11 --until 2026-10-01)
+nat_test(updated_since_max_results EXIT 2 ERR "--max-results must be 1 to 1,000,000" ARGS updated-since 2026-10-11 --max-results 0)
+nat_test(updated_since_not_listable EXIT 2 ERR "doesn't run from --list" ARGS updated-since --list ${FIX}/pairs_mixed.txt)
 
 # B1/M14: once the usage log passes 8 MB it is pruned (under the lock) to at most 4 MB, so it isn't rewritten on every
 # request when 8 days of entries are over 8 MB. The newest entry is kept.
