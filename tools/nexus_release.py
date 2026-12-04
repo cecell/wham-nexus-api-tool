@@ -7,8 +7,8 @@
 The first upload creates the file on the page; later ones add a version of it, and the old version
 moves to Old files. The page's version number follows the Windows file. The Linux tarball, when given,
 is a file of its own ("Nexus API Tool (Linux)", main files, manual download only: a mod manager
-has nothing to install from it). Each file's note is the release's first line (shortened to fit 255
-characters) and that archive's SHA-256 (VirusTotal links are long and stay in the GitHub release notes).
+has nothing to install from it). Every file's note is FILE_NOTE, one fixed text (user, 2026-12-04); the Linux
+file's adds its glibc requirement (LINUX_NOTE). The SHA-256s are in the GitHub release notes.
 The changelog comes from the
 release notes: the first line, then each section heading and bullet, with Markdown stripped, except
 the "Upgrading..." and "Verification" sections. The page's own text is never touched. Re-running is
@@ -37,6 +37,8 @@ GAME = "skyrimspecialedition"
 MOD = "198793"
 FILE_NAME = "Nexus API Tool"
 LINUX_FILE_NAME = "Nexus API Tool (Linux)"
+FILE_NOTE = "New release! Check the changelog here and updated Github wiki pages"
+LINUX_NOTE = FILE_NOTE + ". Linux: 64-bit, glibc 2.38 or newer (Ubuntu 24.04+, current SteamOS and Arch)."
 UA = "wham-nexus-api-tool-release/1.0"
 SKIP_SECTIONS = ("upgrading", "verification")
 
@@ -120,12 +122,8 @@ def main() -> int:
     summary, changelog = parse_notes(a.notes.read_text(encoding="utf-8"))
 
     def note_for(kind: str, sha: str) -> str:
-        tail = f" SHA-256 of this {kind}: {sha}."
-        if len(summary) + len(tail) <= NOTE_MAX:
-            return summary + tail
-        # Nexus refuses a longer file description: shorten the summary at a word, keep the SHA-256 whole.
-        short = summary[:NOTE_MAX - len(tail) - 3].rsplit(" ", 1)[0].rstrip(" ,;:")
-        return f"{short}...{tail}"
+        # The same note on every file (user, 2026-12-04); the hashes are in the GitHub release notes.
+        return LINUX_NOTE if kind == "archive" else FILE_NOTE
 
     mod_id = call("GET", f"{V3}/games/{GAME}/mods/{MOD}")["data"]["id"]
     groups = call("GET", f"{V3}/mods/{mod_id}/files")["data"]["mod_files"]
