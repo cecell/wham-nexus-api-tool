@@ -1,7 +1,9 @@
 # Build to Nexus in one run.
 #
 #   git tag v0.4.0 && git push origin v0.4.0   build, test, package, hash, scan, publish the GitHub
-#                                              release, upload to Nexus Mods (tools/nexus_release.py)
+#                                              release, upload to Nexus Mods (tools/nexus_release.py,
+#                                              mod 198793): the Windows zip and the Linux tar.gz, each a
+#                                              main file of its own
 #   Actions > Release > Run workflow           the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. A retry
@@ -34,10 +36,30 @@ jobs:
     runs-on: windows-2025
     env:
       MSVC_TOOLSET: "14.44"
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Read the vcpkg baseline
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          "baseline=$baseline" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v5
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.baseline }}
+          path: vcpkg
+
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-windows-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}
 
       - name: Check the version and the release notes
         id: version
@@ -55,10 +77,12 @@ jobs:
       - name: Build and test
         shell: cmd
         run: |
+          if not exist vcpkg-cache mkdir vcpkg-cache
+          call vcpkg\bootstrap-vcpkg.bat -disableMetrics || exit /b 1
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSPATH=%%i
           call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=%MSVC_TOOLSET% || exit /b 1
           cl 2>&1 | findstr /C:"Version"
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%\scripts\buildsystems\vcpkg.cmake" || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" || exit /b 1
           cmake --build build || exit /b 1
           ctest --test-dir build --output-on-failure || exit /b 1
           build\nexus-api-tool.exe --version || exit /b 1
@@ -155,8 +179,72 @@ jobs:
             dist/
             dist-notes.md
 
-  publish:
+  # Linux: curl, OpenSSL, libstdc++ and libgcc linked in, so the binary needs only glibc 2.38 or newer (Ubuntu
+  # 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and its SHA-256, released on GitHub and uploaded
+  # to Nexus Mods as "Nexus API Tool (Linux)".
+  build-linux:
     needs: build
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the vcpkg baseline
+        id: vcpkg
+        run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.baseline }}
+          path: vcpkg
+
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-linux-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          gcc --version | head -1
+
+      - name: Build and test
+        run: |
+          mkdir -p vcpkg-cache
+          vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNAT_STATIC_LIBSTDCXX=ON \
+                -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          # Symbol tables of the linked-in libraries make up most of the file; the release doesn't need them.
+          strip build/nexus-api-tool
+          build/nexus-api-tool --version
+          # What the binary needs from the system: glibc only.
+          objdump -T build/nexus-api-tool | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+          if objdump -T build/nexus-api-tool | grep -q GLIBCXX; then echo "libstdc++ is not linked in" && exit 1; fi
+          if ldd build/nexus-api-tool | grep -qE 'libcurl|libssl|libcrypto|libstdc'; then echo "a library is linked dynamically" && exit 1; fi
+
+      - name: Package and hash
+        run: |
+          stage="stage/nexus-api-tool-$VERSION-linux-x86_64"
+          mkdir -p "$stage" dist-linux
+          cp build/nexus-api-tool README.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          tar -C stage -czf "dist-linux/nexus-api-tool-$VERSION-linux-x86_64.tar.gz" "nexus-api-tool-$VERSION-linux-x86_64"
+          (cd dist-linux && sha256sum *.tar.gz > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: dist-linux/
+
+  publish:
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.build.outputs.version }}
@@ -171,8 +259,15 @@ jobs:
         with:
           name: release
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-linux
+          path: dist-linux
+
       - name: Check the hashes
-        run: cd dist && sha256sum -c SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
 
       - name: Publish the GitHub release
         if: ${{ github.ref_type == 'tag' }}
@@ -180,11 +275,11 @@ jobs:
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "Release v$VERSION already exists; left as it is." | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            gh release create "v$VERSION" --verify-tag --title "Nexus API Tool $VERSION" --notes-file dist-notes.md --latest dist/*
+            gh release create "v$VERSION" --verify-tag --title "Nexus API Tool $VERSION" --notes-file dist-notes.md --latest dist/* dist-linux/*
           fi
 
       - name: Upload to Nexus Mods
         run: |
-          args=(--tag "v$VERSION" --zip "dist/nexus-api-tool-$VERSION.zip" --notes dist-notes.md)
+          args=(--tag "v$VERSION" --zip "dist/nexus-api-tool-$VERSION.zip" --linux "dist-linux/nexus-api-tool-$VERSION-linux-x86_64.tar.gz" --notes dist-notes.md)
           if [ "$PUBLISH" != "true" ]; then args+=(--dry-run); fi
           python3 tools/nexus_release.py "${args[@]}"

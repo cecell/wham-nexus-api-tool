@@ -1,13 +1,13 @@
 # nexus-api-tool
 A tool for the modding community to work with Nexus Mods pages through the Nexus Mods API.
 
-A small Windows command-line program that reads a Nexus Mods page and prints it as JSON (UTF-8). Made to be easy for
-scripts and AI agents to call.
+A small command-line program for Windows and Linux (including SteamOS) that reads a Nexus Mods page and prints it as
+JSON (UTF-8). Made to be easy for scripts and AI agents to call.
 
 Most commands only read. These ones write something:
 
 - `dl-file` and `save-desc` save a file on your PC, where `--dest` says.
-- Every request is logged in `nexus-api-tool-usage.jsonl` beside the exe (see [Rate limits](#rate-limits)).
+- Every request is logged in `nexus-api-tool-usage.jsonl` beside the program (see [Rate limits](#rate-limits)).
 - `set-desc` replaces a mod page's description, after saving a backup of the current one on your PC.
 - `upload-file` adds a file to a mod page.
 
@@ -21,7 +21,18 @@ Set one environment variable to your personal API key, from nexusmods.com > Site
 setx NEXUS_API_KEY "your key"
 ```
 
+On Linux, put it in your shell's start-up file (for example `~/.bashrc`):
+
+```
+export NEXUS_API_KEY="your key"
+```
+
 The name is fixed, so the same setup works for everybody. The key is sent only to the Nexus API and is never printed.
+
+**Linux:** unpack `nexus-api-tool-<version>-linux-x86_64.tar.gz` anywhere and run `./nexus-api-tool`, or copy it into a
+folder on your `PATH` (such as `~/.local/bin`). It needs glibc 2.38 or newer (Ubuntu 24.04, current SteamOS and Arch)
+and nothing else. It uses the system's certificate store; if yours is somewhere unusual, set `SSL_CERT_FILE` to the
+bundle.
 
 ## Commands
 
@@ -212,7 +223,8 @@ API, and what Nexus Mods last said is left of the limits. Uploads have their own
 Cloudflare. `--verbose` adds a breakdown by command; `--per s|m|h|d` (or `sec`, `second`, `min`, `minute`, `hr`, `hour`,
 `day`) sets the window.
 
-The data comes from two files beside the exe, or in `%LOCALAPPDATA%\nexus-api-tool` when that folder can't be written
+The data comes from two files beside the program, or, when that folder can't be written, in
+`%LOCALAPPDATA%\nexus-api-tool` (Windows) or `~/.local/share/nexus-api-tool` (Linux; `$XDG_DATA_HOME` if set)
 (the `NEXUS_API_TOOL_DATA_DIR` environment variable names another folder; the tests use that):
 `nexus-api-tool-usage.jsonl` (every request: time, command, API, status, and the limits Nexus reported) and
 `nexus-api-tool-state.json` (the time of the last request of each kind, and the last reported limits). The log keeps
@@ -248,7 +260,7 @@ Change one section without touching the rest, reuse blocks across mods, and star
 nexus-api-tool settings --projects-root D:\Modding\Descriptions
 ```
 
-It's stored in `nexus-api-tool-settings.json` beside the exe. Every `desc-` command also takes `--root <folder>` instead.
+It's stored in `nexus-api-tool-settings.json` beside the program (or in the data folder above). Every `desc-` command also takes `--root <folder>` instead.
 A mod's project is `<projects root>\<game>\<mod id>\`: `page.json` and one `.bbcode` file per part.
 
 **Section markers.** Each section's heading line starts with an empty link to an anchor:
@@ -355,9 +367,18 @@ Needs Visual Studio's C++ tools, CMake, Ninja and vcpkg (`VCPKG_ROOT` set):
 build.cmd
 ```
 
+On Linux: GCC 13 or newer, CMake, Ninja and vcpkg (`VCPKG_ROOT` set). vcpkg builds curl and OpenSSL at the versions
+`vcpkg.json` pins; `NAT_STATIC_LIBSTDCXX` links libstdc++ in too, as the release does:
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNAT_STATIC_LIBSTDCXX=ON \
+      -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build && ctest --test-dir build
+```
+
 `build.cmd` also runs the tests (`ctest`). They never touch the network or the real data folder: each test gets its own
 data folder under `build\test_data`, a dummy API key, and a replay file (`tests\replay\`) that answers every request
 instead of Nexus Mods (`NEXUS_API_TOOL_REPLAY`; a request no rule answers fails).
 
-The result is `build\nexus-api-tool.exe`, a single file with no runtime dependencies. On a machine with a firewall
+The result is `build\nexus-api-tool.exe` (Linux: `build/nexus-api-tool`), a single file with no runtime dependencies. On a machine with a firewall
 that asks about new programs, it has to be allowed to reach the internet the first time.

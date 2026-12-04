@@ -1,0 +1,5 @@
+# Test archives are bytes: no line-ending conversion, so their hashes are the same on every system.
+*.7z binary
+*.zip binary
+# Shell scripts run on Linux.
+*.sh text eol=lf

@@ -1,19 +1,47 @@
 cmake_minimum_required(VERSION 3.21)
 
-# One self-contained exe: static CRT, so it runs without the Visual C++ redistributable.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
+# One self-contained program on each system. Windows: static CRT, so it runs without the Visual C++
+# redistributable. Linux: vcpkg's static libraries (x64-linux), and with NAT_STATIC_LIBSTDCXX libstdc++ and
+# libgcc linked in too, so the binary needs only glibc. The triplet has to be chosen before project().
+if("$ENV{OS}" STREQUAL "Windows_NT")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
+else()
+    set(VCPKG_TARGET_TRIPLET "x64-linux" CACHE STRING "")
+endif()
 
-# The one place for the version: the exe and the release workflow both read it from here.
+# The one place for the version: the program and the release workflow both read it from here.
 project(nexus_api_tool VERSION 0.5.2 LANGUAGES CXX)
 
 find_package(nlohmann_json CONFIG REQUIRED)
 
-add_executable(nexus-api-tool src/main.cpp)
+# Everything OS-specific is in src/platform_*.cpp, behind src/platform.h.
+if(WIN32)
+    add_executable(nexus-api-tool src/main.cpp src/platform_win.cpp)
+else()
+    add_executable(nexus-api-tool src/main.cpp src/platform_posix.cpp)
+endif()
 target_compile_features(nexus-api-tool PRIVATE cxx_std_17)
-target_compile_definitions(nexus-api-tool PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS APP_VERSION="${PROJECT_VERSION}")
-target_compile_options(nexus-api-tool PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(nexus-api-tool PRIVATE nlohmann_json::nlohmann_json winhttp advapi32 bcrypt crypt32)
+target_compile_definitions(nexus-api-tool PRIVATE APP_VERSION="${PROJECT_VERSION}")
+if(MSVC)
+    target_compile_definitions(nexus-api-tool PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(nexus-api-tool PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(nexus-api-tool PRIVATE -Wall -Wextra)
+endif()
+target_link_libraries(nexus-api-tool PRIVATE nlohmann_json::nlohmann_json)
+if(WIN32)
+    target_link_libraries(nexus-api-tool PRIVATE winhttp advapi32 bcrypt)
+else()
+    # libcurl for HTTP (OpenSSL for TLS) and OpenSSL's libcrypto for MD5, both from vcpkg.
+    find_package(CURL CONFIG REQUIRED)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(nexus-api-tool PRIVATE CURL::libcurl OpenSSL::Crypto)
+    option(NAT_STATIC_LIBSTDCXX "Link libstdc++ and libgcc statically (release builds)" OFF)
+    if(NAT_STATIC_LIBSTDCXX)
+        target_link_options(nexus-api-tool PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+endif()
 
 # Tests run the exe through tests/run_case.cmake, which checks the exit code, stdout and stderr separately.
 # Every test gets its own data folder (log, state, lock, settings) under the build folder, a dummy API key, and a
@@ -174,6 +202,10 @@ nat_test(upload_changelog_fails EXIT 1 REPLAY ${TESTS}/replay/upload_changelog_f
          OUT "\"uploaded\": true.*file-uuid-9.*\"changelog_added\": false" ERR "WAS uploaded.*file-uuid-9.*Don't run upload-file again")
 nat_test(upload_changelog_throttled EXIT 3 REPLAY ${TESTS}/replay/upload_changelog_throttled.json ARGS ${UPLOAD_ARGS}
          OUT "\"uploaded\": true.*\"rate_limited_by\": \"Cloudflare\".*\"retry_after\": 77" ERR "WAS uploaded")
+# The upload's MD5, as hex in the JSON body and as base64 in the Content-MD5 header (tests/fixtures/small.7z).
+nat_test(upload_md5 EXIT 1 REPLAY ${TESTS}/replay/upload_changelog_fails.json ARGS ${UPLOAD_ARGS}
+         FILE_MATCH "${TEST_DATA}/upload_md5/replay-requests.jsonl=>md5[^0-9a-f]+a62f430f5cea2b27dc0776d644e81648"
+                    "${TEST_DATA}/upload_md5/replay-requests.jsonl=>content_md5[^A-Za-z0-9]+pi9DD1zqKyfcB3bWROgWSA==")
 nat_test(upload_create_fails EXIT 1 REPLAY ${TESTS}/replay/upload_create_fails.json ARGS ${UPLOAD_ARGS}
          OUT "\"uploaded\": false.*\"upload_id\": \"up-1\"" ERR "up-1.*no file was created")
 

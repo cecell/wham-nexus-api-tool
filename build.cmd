@@ -13,3 +13,6 @@ cd /d "%~dp0"
 cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=%CFG% "-DCMAKE_TOOLCHAIN_FILE=%VCPKG%\scripts\buildsystems\vcpkg.cmake" || exit /b 1
 cmake --build build || exit /b 1
 ctest --test-dir build --output-on-failure || exit /b 1
+rem Local after-build step (not in git): build.local.cmd, if present, runs only after the tests pass,
+rem e.g. to copy build\nexus-api-tool.exe somewhere on PATH.
+if exist "%~dp0build.local.cmd" call "%~dp0build.local.cmd" || exit /b 1

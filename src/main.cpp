@@ -3,16 +3,6 @@
 // Sources: the v1 REST API (needs an API key) for description, changelog and downloads, the public v2 GraphQL API for
 // file lists, requirements and dependents, and the v3 REST API for changing a mod page. Everything is printed as JSON (UTF-8) on stdout; errors go to stderr.
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <bcrypt.h>
-#include <wincrypt.h>
-#include <winhttp.h>
-
-#include <fcntl.h>
-#include <io.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -29,13 +19,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include "platform.h"
+
 namespace fs = std::filesystem;
 using json = nlohmann::ordered_json;
 
 namespace {
 
 // The one environment variable the tool reads its key from. Everybody sets the same name.
-constexpr const wchar_t* kKeyEnvVar = L"NEXUS_API_KEY";
 constexpr const char* kKeyEnvVarText = "NEXUS_API_KEY";
 
 constexpr const char* kToolName = "nexus-api-tool";
@@ -162,8 +153,9 @@ API KEY
   variable (nexusmods.com > Site preferences > API Keys). GraphQL needs no key.
 
 FILES
-  nexus-api-tool-usage.jsonl and nexus-api-tool-state.json beside the exe (or in %LOCALAPPDATA%\nexus-api-tool
-  when that folder can't be written): every request made, and the last limits Nexus Mods reported.
+  nexus-api-tool-usage.jsonl and nexus-api-tool-state.json beside the program (or, when that folder can't be
+  written, in %LOCALAPPDATA%\nexus-api-tool on Windows, ~/.local/share/nexus-api-tool on Linux): every request
+  made, and the last limits Nexus Mods reported.
   NEXUS_API_TOOL_DATA_DIR names another folder for them (and for the settings file).
 
 EXIT CODES
@@ -184,7 +176,7 @@ struct RateLimited : Failure {
 };
 
 // A failure that still has something to report on stdout, for example a file that was uploaded before a later step
-// failed. wmain prints `report` as JSON on stdout and the message on stderr.
+// failed. main prints `report` as JSON on stdout and the message on stderr.
 struct ReportedFailure : Failure {
     json report;
     ReportedFailure(int exit_code, const std::string& message, json r) : Failure(exit_code, message), report(std::move(r)) {}
@@ -200,22 +192,6 @@ struct BadItem : Failure {
 };
 [[noreturn]] void bad_item(const std::string& message) { throw BadItem(message); }
 
-std::wstring to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-std::string to_utf8(const std::wstring& s) {
-    if (s.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
@@ -224,25 +200,14 @@ std::string lower(std::string s) {
 // ---------------------------------------------------------------- API key
 
 std::string api_key() {
-    wchar_t buf[512];
-    DWORD n = GetEnvironmentVariableW(kKeyEnvVar, buf, 512);
-    if (n > 0 && n < 512) return to_utf8(buf);
-    // A variable set after this shell started is only in the registry so far.
-    DWORD size = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Environment", kKeyEnvVar, RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS)
-        return to_utf8(buf);
+    // Windows also reads the user's saved variables, so a key set after this shell started is found.
+    std::string key = plat::user_env(kKeyEnvVarText);
+    if (!key.empty()) return key;
     fail(std::string("no API key: set the ") + kKeyEnvVarText +
          " environment variable to your personal key (nexusmods.com > Site preferences > API Keys)");
 }
 
 // ---------------------------------------------------------------- HTTP
-
-struct HttpCloser {
-    void operator()(void* h) const {
-        if (h) WinHttpCloseHandle(h);
-    }
-};
-using HttpHandle = std::unique_ptr<void, HttpCloser>;
 
 // CDN links can hold spaces and non-ASCII names. Existing %XX, '?' and the like stay as they are.
 std::string encode_url(const std::string& url) {
@@ -266,25 +231,8 @@ struct Http {
     std::map<std::string, std::string> headers;  // lower-case names: x-rl-*, retry-after, server, cf-ray
 };
 
-// What a WinHTTP error code means, in words.
-std::string connection_problem(DWORD code, const std::wstring& host) {
-    std::string h = to_utf8(host);
-    switch (code) {
-        case 12007: return "could not find " + h + ". Is the computer online?";
-        case 12029: return "could not connect to " + h + ". Is the computer online, or is a firewall blocking nexus-api-tool.exe?";
-        case 12002: return h + " took too long to answer (the request timed out). Try again in a few minutes.";
-        case 12030: return "the connection to " + h + " was cut off. Try again in a few minutes.";
-        case 12175: return "the secure connection to " + h + " failed (certificate or TLS problem).";
-        default: return "the request to " + h + " failed (WinHTTP error " + std::to_string(code) + ").";
-    }
-}
-
 // An environment variable of this process only (never the registry), or "".
-std::string env_text(const wchar_t* name) {
-    std::wstring buf(32768, L'\0');
-    DWORD n = GetEnvironmentVariableW(name, buf.data(), static_cast<DWORD>(buf.size()));
-    return n > 0 && n < buf.size() ? to_utf8(buf.substr(0, n)) : std::string();
-}
+std::string env_text(const char* name) { return plat::env(name); }
 
 std::string read_file(const fs::path& path);
 fs::path data_dir();
@@ -296,14 +244,14 @@ bool valid_utf8(const std::string& s);
 // "body_match" (optional: text the request body must contain, which tells GraphQL calls to one URL apart)}]};
 // the first rule that matches and isn't used up answers.
 // A request no rule matches fails. Every request is appended to replay-requests.jsonl in the data folder.
-bool replay_on() { return !env_text(L"NEXUS_API_TOOL_REPLAY").empty(); }
+bool replay_on() { return !env_text("NEXUS_API_TOOL_REPLAY").empty(); }
 
-Http replay_send(const std::string& method, const std::string& url, const std::string& body,
+Http replay_send(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                  const std::function<void(const char*, size_t)>& sink) {
     static json rules;
     static std::vector<int> used;
     if (rules.is_null()) {
-        std::string file = env_text(L"NEXUS_API_TOOL_REPLAY");
+        std::string file = env_text("NEXUS_API_TOOL_REPLAY");
         json j = json::parse(read_file(fs::u8path(file)), nullptr, false);
         rules = j.is_object() && j.contains("rules") && j["rules"].is_array() ? j["rules"] : json::array();
         used.assign(rules.size(), 0);
@@ -312,8 +260,11 @@ Http replay_send(const std::string& method, const std::string& url, const std::s
     {
         json entry = {{"method", method}, {"url", bare}};
         entry["body"] = body.size() <= 8192 && valid_utf8(body) ? json(body) : json(std::to_string(body.size()) + " bytes");
+        // The one header tests check: the upload's MD5 (never the API key).
+        for (const auto& h : headers)
+            if (lower(h).rfind("content-md5:", 0) == 0) entry["content_md5"] = h.substr(h.find(':') + 2);
         std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
-        FILE* f = _wfopen((data_dir() / L"replay-requests.jsonl").c_str(), L"ab");
+        FILE* f = plat::open_file(data_dir() / "replay-requests.jsonl", "ab");
         if (f) {
             std::fwrite(line.data(), 1, line.size(), f);
             std::fclose(f);
@@ -329,7 +280,7 @@ Http replay_send(const std::string& method, const std::string& url, const std::s
         result.status = r.value("status", 200);
         if (r.contains("headers"))
             for (auto& [k, v] : r["headers"].items()) result.headers[lower(k)] = v.get<std::string>();
-        std::string text = r.contains("body_file") ? read_file(fs::u8path(env_text(L"NEXUS_API_TOOL_REPLAY")).parent_path() / fs::u8path(r["body_file"].get<std::string>()))
+        std::string text = r.contains("body_file") ? read_file(fs::u8path(env_text("NEXUS_API_TOOL_REPLAY")).parent_path() / fs::u8path(r["body_file"].get<std::string>()))
                            : !r.contains("body")      ? std::string()
                            : r["body"].is_string()    ? r["body"].get<std::string>()
                                                       : r["body"].dump();
@@ -346,79 +297,19 @@ Http replay_send(const std::string& method, const std::string& url, const std::s
 // Sends one request. sink receives the body of a 200 response, piece by piece.
 Http send(const std::string& method, const std::string& url, const std::vector<std::string>& headers,
           const std::string& body, const std::function<void(const char*, size_t)>& sink) {
-    if (replay_on()) return replay_send(method, url, body, sink);
-    std::wstring wurl = to_wide(encode_url(url));
-    URL_COMPONENTS parts{};
-    parts.dwStructSize = sizeof(parts);
-    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &parts)) fail("bad URL from the server");
-    std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
-    if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-
-    std::wstring agent = to_wide(std::string(kToolName) + "/" + kToolVersion);
-    HttpHandle session(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                                   WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) fail("could not start WinHTTP");
-    WinHttpSetTimeouts(session.get(), 30000, 30000, 60000, 120000);
-    HttpHandle connection(WinHttpConnect(session.get(), host.c_str(), parts.nPort, 0));
-    if (!connection) fail("could not connect to the server");
-    DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-    HttpHandle request(WinHttpOpenRequest(connection.get(), to_wide(method).c_str(), path.c_str(), nullptr,
-                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!request) fail("could not create the request");
-    for (const auto& h : headers) {
-        std::wstring wh = to_wide(h);
-        WinHttpAddRequestHeaders(request.get(), wh.c_str(), static_cast<DWORD>(wh.size()), WINHTTP_ADDREQ_FLAG_ADD);
-    }
-    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
-                            static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) ||
-        !WinHttpReceiveResponse(request.get(), nullptr))
-        fail(connection_problem(GetLastError(), host));
-
+    if (replay_on()) return replay_send(method, url, headers, body, sink);
     Http result;
-    DWORD status = 0, size = sizeof(status);
-    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                        &status, &size, WINHTTP_NO_HEADER_INDEX);
-    result.status = static_cast<int>(status);
-    DWORD raw_size = 0;
-    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &raw_size,
-                        WINHTTP_NO_HEADER_INDEX);
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && raw_size > 0) {
-        std::wstring raw(raw_size / sizeof(wchar_t) + 1, L'\0');
-        if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw.data(), &raw_size,
-                                WINHTTP_NO_HEADER_INDEX)) {
-            std::string text = to_utf8(raw.c_str());
-            size_t start = 0;
-            while (start < text.size()) {
-                size_t end = text.find("\r\n", start);
-                if (end == std::string::npos) end = text.size();
-                std::string line = text.substr(start, end - start);
-                size_t colon = line.find(':');
-                if (colon != std::string::npos) {
-                    std::string name = lower(line.substr(0, colon));
-                    std::string value = line.substr(colon + 1);
-                    while (!value.empty() && value.front() == ' ') value.erase(0, 1);
-                    if (name.rfind("x-rl-", 0) == 0 || name == "retry-after" || name == "server" || name == "cf-ray")
-                        result.headers[name] = value;
-                }
-                start = end + 2;
-            }
-        }
-    }
-
-    std::vector<char> buffer(1 << 20);
-    for (;;) {
-        DWORD got = 0;
-        if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &got))
-            fail(connection_problem(GetLastError(), host));
-        if (got == 0) break;
-        if (result.status >= 200 && result.status < 300)
-            sink(buffer.data(), got);
-        else if (result.error_body.size() < 4096)
-            result.error_body.append(buffer.data(), got);
-    }
+    plat::HttpReply r = plat::http(method, encode_url(url), headers, body, std::string(kToolName) + "/" + kToolVersion,
+                                   [&](int status, const char* data, size_t size) {
+                                       if (status >= 200 && status < 300)
+                                           sink(data, size);
+                                       else if (result.error_body.size() < 4096)
+                                           result.error_body.append(data, size);
+                                   });
+    if (!r.error.empty()) fail(r.error);
+    result.status = r.status;
+    for (const auto& [name, value] : r.headers)
+        if (name.rfind("x-rl-", 0) == 0 || name == "retry-after" || name == "server" || name == "cf-ray") result.headers[name] = value;
     return result;
 }
 
@@ -477,19 +368,11 @@ long long gap_ms(Kind k) {
     return k == Kind::Query ? kQueryGapMs : k == Kind::Download ? kDownloadGapMs : kUploadGapMs;
 }
 
-long long now_ms() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER u;
-    u.LowPart = ft.dwLowDateTime;
-    u.HighPart = ft.dwHighDateTime;
-    return static_cast<long long>(u.QuadPart / 10000ULL) - 11644473600000LL;
-}
+long long now_ms() { return plat::now_ms(); }
 
 std::string iso_ms(long long ms) {
     std::time_t t = static_cast<std::time_t>(ms / 1000);
-    std::tm utc{};
-    gmtime_s(&utc, &t);
+    std::tm utc = plat::utc(t);
     char buffer[40];
     std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
     return buffer;
@@ -497,8 +380,7 @@ std::string iso_ms(long long ms) {
 
 std::string clock_utc(long long ms) {
     std::time_t t = static_cast<std::time_t>(ms / 1000);
-    std::tm utc{};
-    gmtime_s(&utc, &t);
+    std::tm utc = plat::utc(t);
     char buffer[40];
     std::strftime(buffer, sizeof(buffer), "%H:%M UTC on %Y-%m-%d", &utc);
     return buffer;
@@ -510,7 +392,7 @@ long long parse_reset(const std::string& s) {
     if (std::sscanf(s.c_str(), "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) return 0;
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
-    return static_cast<long long>(_mkgmtime(&tm)) * 1000;
+    return static_cast<long long>(plat::from_utc(tm)) * 1000;
 }
 
 std::string with_commas(long long n) {
@@ -528,30 +410,21 @@ fs::path data_dir() {
     static fs::path dir;
     if (!dir.empty()) return dir;
     // NEXUS_API_TOOL_DATA_DIR replaces the folder: tests use it to keep away from the real log, state and settings.
-    std::string override_dir = env_text(L"NEXUS_API_TOOL_DATA_DIR");
+    std::string override_dir = env_text("NEXUS_API_TOOL_DATA_DIR");
     if (!override_dir.empty()) {
         dir = fs::u8path(override_dir);
         std::error_code ec;
         fs::create_directories(dir, ec);
         return dir;
     }
-    auto writable = [](const fs::path& d) {
-        fs::path probe = d / L"nexus-api-tool-usage.jsonl";
-        HANDLE h = CreateFileW(probe.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        CloseHandle(h);
-        return true;
-    };
-    std::wstring exe(32768, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    fs::path beside = fs::path(exe.substr(0, n)).parent_path();
-    if (n > 0 && writable(beside)) {
+    auto writable = [](const fs::path& d) { return plat::append_file(d / "nexus-api-tool-usage.jsonl", "") >= 0; };
+    fs::path exe = plat::exe_path();
+    fs::path beside = exe.parent_path();
+    if (!exe.empty() && writable(beside)) {
         dir = beside;
     } else {
-        wchar_t buf[32768];
-        DWORD m = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 32768);
-        fs::path local = (m > 0 && m < 32768) ? fs::path(buf) / L"nexus-api-tool" : fs::temp_directory_path() / L"nexus-api-tool";
+        fs::path user = plat::user_data_dir();
+        fs::path local = !user.empty() ? user / "nexus-api-tool" : fs::temp_directory_path() / "nexus-api-tool";
         std::error_code ec;
         fs::create_directories(local, ec);
         dir = local;
@@ -559,26 +432,20 @@ fs::path data_dir() {
     return dir;
 }
 
-fs::path usage_path() { return data_dir() / L"nexus-api-tool-usage.jsonl"; }
-fs::path state_path() { return data_dir() / L"nexus-api-tool-state.json"; }
+fs::path usage_path() { return data_dir() / "nexus-api-tool-usage.jsonl"; }
+fs::path state_path() { return data_dir() / "nexus-api-tool-state.json"; }
 
 // Several copies of the tool can run at once; this serialises their pacing and state updates.
 struct StateLock {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    plat::FileLock lock;
     StateLock() {
-        fs::path p = data_dir() / L"nexus-api-tool.lock";
+        fs::path p = data_dir() / "nexus-api-tool.lock";
         for (int i = 0; i < 1500; ++i) {
-            h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) return;
-            Sleep(100);
+            if (lock.try_lock(p)) return;
+            plat::sleep_ms(100);
         }
         fail("another copy of nexus-api-tool has held " + p.u8string() + " for over two minutes. Check for a copy that hangs.");
     }
-    ~StateLock() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    }
-    StateLock(const StateLock&) = delete;
-    StateLock& operator=(const StateLock&) = delete;
 };
 
 json load_state() {
@@ -594,13 +461,13 @@ json load_state() {
 
 void save_state(const json& s) {
     fs::path tmp = state_path();
-    tmp += L".tmp";
+    tmp += ".tmp";
     std::string text = s.dump(1);
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    FILE* f = plat::open_file(tmp, "wb");
     if (!f) return;  // pacing state is a convenience; never fail a request over it
     bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = std::fclose(f) == 0 && ok;
-    if (ok) MoveFileExW(tmp.c_str(), state_path().c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (ok) plat::replace_file(tmp, state_path());
 }
 
 constexpr long long kUsagePruneBytes = 8LL * 1024 * 1024, kUsageKeepBytes = 4LL * 1024 * 1024;
@@ -626,12 +493,12 @@ void prune_usage() {
             kept.erase(0, from == std::string::npos ? kept.size() : from + 1);
         }
         fs::path tmp = usage_path();
-        tmp += L".tmp";
-        FILE* f = _wfopen(tmp.c_str(), L"wb");
+        tmp += ".tmp";
+        FILE* f = plat::open_file(tmp, "wb");
         if (!f) return;
         std::fwrite(kept.data(), 1, kept.size(), f);
         std::fclose(f);
-        MoveFileExW(tmp.c_str(), usage_path().c_str(), MOVEFILE_REPLACE_EXISTING);
+        plat::replace_file(tmp, usage_path());
     } catch (const std::exception&) {
     }
 }
@@ -639,15 +506,8 @@ void prune_usage() {
 // The caller holds the StateLock.
 void log_usage(const json& entry) {
     std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
-    HANDLE h = CreateFileW(usage_path().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
-    CloseHandle(h);
-    if (size.QuadPart > kUsagePruneBytes) prune_usage();
+    long long size = plat::append_file(usage_path(), line);
+    if (size > kUsagePruneBytes) prune_usage();
 }
 
 long long header_number(const Http& r, const char* name) {
@@ -734,7 +594,7 @@ Http api_send(Api api, const std::string& method, const std::string& url, const 
             state["last"][kind_name(kind)] = slot;
             save_state(state);
         }
-        if (wait > 0) Sleep(static_cast<DWORD>(wait));
+        plat::sleep_ms(wait);
     }
 
     long long started = now_ms();
@@ -1044,8 +904,7 @@ bool is_archived(int category) { return category == 6 || category == 7; }
 
 std::string iso_time(long long timestamp) {
     std::time_t t = static_cast<std::time_t>(timestamp);
-    std::tm utc{};
-    gmtime_s(&utc, &t);
+    std::tm utc = plat::utc(t);
     char buffer[40];
     std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S.000+00:00", &utc);
     return buffer;
@@ -1176,7 +1035,7 @@ json cmd_dl_file(const Target& t, const std::string& file, const DownloadOptions
     if (file_name.empty()) fail("Nexus Mods gave no file name for file " + file + " of mod " + t.mod + ".");
     long long size = info.contains("size_in_bytes") && info["size_in_bytes"].is_number_integer() ? info["size_in_bytes"].get<long long>() : -1;
 
-    fs::path target = to_wide(o.dest);
+    fs::path target = fs::u8path(o.dest);
     bool is_folder = fs::is_directory(target) || o.dest.back() == '/' || o.dest.back() == '\\';
     if (is_folder) target /= fs::u8path(file_name);
 
@@ -1212,9 +1071,9 @@ json cmd_dl_file(const Target& t, const std::string& file, const DownloadOptions
 
     if (target.has_parent_path()) fs::create_directories(target.parent_path());
     fs::path part = target;
-    part += L".part";
+    part += ".part";
 
-    FILE* out_file = _wfopen(part.c_str(), L"wb");
+    FILE* out_file = plat::open_file(part, "wb");
     if (!out_file) fail("cannot write " + part.u8string());
     long long written = 0;
     try {
@@ -1410,7 +1269,7 @@ json cmd_dependents(const Target& t) {
 // ---------------------------------------------------------------- local files
 
 std::string read_file(const fs::path& path) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
+    FILE* f = plat::open_file(path, "rb");
     if (!f) fail("cannot read " + path.u8string());
     std::string out;
     char buffer[65536];
@@ -1425,22 +1284,53 @@ std::string read_file(const fs::path& path) {
 // Reads the file back, so a backup that didn't really land is caught before anything is overwritten.
 void write_file(const fs::path& path, const std::string& data) {
     if (path.has_parent_path()) fs::create_directories(path.parent_path());
-    FILE* f = _wfopen(path.c_str(), L"wb");
+    FILE* f = plat::open_file(path, "wb");
     if (!f) fail("cannot write " + path.u8string());
     size_t written = std::fwrite(data.data(), 1, data.size(), f);
     bool failed = std::fclose(f) != 0 || written != data.size();
     if (failed || read_file(path) != data) fail("cannot write " + path.u8string());
 }
 
+// Valid UTF-8: no stray or missing continuation bytes, no overlong forms, no surrogates, nothing above U+10FFFF.
 bool valid_utf8(const std::string& s) {
-    return s.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0) > 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t n;
+        unsigned long cp;
+        if ((c & 0xE0) == 0xC0) {
+            n = 1;
+            cp = c & 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            n = 2;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            n = 3;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        if (i + n >= s.size()) return false;
+        for (size_t k = 1; k <= n; ++k) {
+            unsigned char d = static_cast<unsigned char>(s[i + k]);
+            if ((d & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if ((n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += n + 1;
+    }
+    return true;
 }
 
 std::string utc_stamp() {
-    SYSTEMTIME t;
-    GetSystemTime(&t);
+    std::tm t = plat::utc(static_cast<std::time_t>(plat::now_ms() / 1000));
     char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", &t);
     return buffer;
 }
 
@@ -1507,8 +1397,8 @@ json v3_mod(const Target& t) { return v3_call("GET", "/games/" + t.game + "/mods
 
 json cmd_save_desc(const Target& t, const std::string& dest, bool force) {
     json mod = v3_mod(t);
-    fs::path target = to_wide(dest);
-    if (fs::is_directory(target) || dest.back() == '/' || dest.back() == '\\') target /= to_wide(t.mod + "-description.bbcode");
+    fs::path target = fs::u8path(dest);
+    if (fs::is_directory(target) || dest.back() == '/' || dest.back() == '\\') target /= fs::u8path(t.mod + "-description.bbcode");
     if (fs::exists(target) && !force) fail(target.u8string() + " already exists (--force replaces it)");
     std::string text = clean_text(text_of(mod, "description"));
     write_file(target, text);
@@ -1523,7 +1413,7 @@ json cmd_save_desc(const Target& t, const std::string& dest, bool force) {
 json backup_description(const Target& t, const std::string& stored, const fs::path& folder) {
     if (stored.empty()) fail("could not read the current description, so it can't be backed up; nothing was changed");
     std::string base = t.mod + "-" + utc_stamp() + "-description";
-    fs::path bbcode = folder / to_wide(base + ".bbcode"), raw = folder / to_wide(base + ".raw.txt");
+    fs::path bbcode = folder / fs::u8path(base + ".bbcode"), raw = folder / fs::u8path(base + ".raw.txt");
     write_file(bbcode, clean_text(stored));
     write_file(raw, stored);
     return {{"bbcode", fs::absolute(bbcode).u8string()}, {"as_stored", fs::absolute(raw).u8string()}};
@@ -1533,7 +1423,7 @@ json backup_description(const Target& t, const std::string& stored, const fs::pa
 // holds even when the read-back fails.
 json cmd_set_desc(const Target& t, const std::string& file, std::string backup_dir, bool dry_run, bool allow_html,
                   const std::function<void()>& on_sent = nullptr) {
-    fs::path input = to_wide(file);
+    fs::path input = fs::u8path(file);
     std::string raw_input = read_file(input);
     if (!valid_utf8(raw_input)) fail(file + " isn't valid UTF-8; save it as UTF-8 first");
     std::string text = normalize_text(raw_input);
@@ -1542,7 +1432,7 @@ json cmd_set_desc(const Target& t, const std::string& file, std::string backup_d
 
     json mod = v3_mod(t);
     std::string stored = text_of(mod, "description");
-    fs::path folder = backup_dir.empty() ? fs::absolute(input).parent_path() / L"nexus-api-tool-backups" : fs::path(to_wide(backup_dir));
+    fs::path folder = backup_dir.empty() ? fs::absolute(input).parent_path() / "nexus-api-tool-backups" : fs::u8path(backup_dir);
     json backup = backup_description(t, stored, folder);
 
     json out = t.header();
@@ -1572,9 +1462,7 @@ json cmd_set_desc(const Target& t, const std::string& file, std::string backup_d
 }
 
 std::string md5_of(const std::string& data, bool hex) {
-    unsigned char hash[16];
-    if (BCryptHash(BCRYPT_MD5_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), static_cast<ULONG>(data.size()), hash, sizeof(hash)) != 0)
-        fail("could not hash the file");
+    std::array<unsigned char, 16> hash = plat::md5(data);
     if (hex) {
         std::string out;
         char piece[3];
@@ -1584,11 +1472,17 @@ std::string md5_of(const std::string& data, bool hex) {
         }
         return out;
     }
-    DWORD size = 0;
-    CryptBinaryToStringA(hash, sizeof(hash), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &size);
-    std::string out(size, '\0');
-    CryptBinaryToStringA(hash, sizeof(hash), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out.data(), &size);
-    out.resize(size);
+    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < hash.size(); i += 3) {
+        unsigned long v = static_cast<unsigned long>(hash[i]) << 16;
+        if (i + 1 < hash.size()) v |= static_cast<unsigned long>(hash[i + 1]) << 8;
+        if (i + 2 < hash.size()) v |= hash[i + 2];
+        out += b64[(v >> 18) & 63];
+        out += b64[(v >> 12) & 63];
+        out += i + 1 < hash.size() ? b64[(v >> 6) & 63] : '=';
+        out += i + 2 < hash.size() ? b64[v & 63] : '=';
+    }
     return out;
 }
 
@@ -1613,7 +1507,7 @@ json cmd_upload_file(const Target& t, const UploadArgs& a) {
     check_no_html("--note", a.note, a.allow_html);
     check_no_html("--changelog", a.changelog, a.allow_html);
 
-    fs::path path = to_wide(a.file);
+    fs::path path = fs::u8path(a.file);
     if (!fs::is_regular_file(path)) fail(a.file + " isn't a file");
     long long size = static_cast<long long>(fs::file_size(path));
     if (size == 0) fail(a.file + " is empty");
@@ -1671,7 +1565,7 @@ json cmd_upload_file(const Target& t, const UploadArgs& a) {
         finalised = true;
         std::string state;
         for (int tries = 0; tries < 90 && state != "available"; ++tries) {
-            Sleep(2000);
+            plat::sleep_ms(2000);
             state = text_of(v3_call("GET", "/uploads/" + upload_id)["data"], "state");
         }
         if (state != "available") fail("Nexus never finished processing the upload (state: " + state + ")");
@@ -2005,13 +1899,12 @@ long long parse_when(const std::string& s, const char* what) {
     if (n != 3 && n != 6) bad_args(std::string(what) + " must be a date (2026-10-11), a date and time (2026-10-11T10:04:39, UTC) or Unix seconds");
     if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) bad_args(std::string(what) + ": \"" + s + "\" isn't a valid date");
     tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = d; tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = se;
-    return static_cast<long long>(_mkgmtime(&tm));
+    return static_cast<long long>(plat::from_utc(tm));
 }
 
 std::string iso_utc(long long t) {
     std::time_t tt = static_cast<std::time_t>(t);
-    std::tm tm{};
-    gmtime_s(&tm, &tt);
+    std::tm tm = plat::utc(tt);
     char buf[32];
     std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
     return buf;
@@ -2246,7 +2139,7 @@ void print(const std::string& text) { std::fwrite(text.data(), 1, text.size(), s
 // other empty tag was stripped by the editor, unknown tags show as text). The live page is split at those markers.
 // Templates (<root>\templates\<name>\) have the same layout; {{var}} and {{> partial}} are filled in when a page is built.
 
-fs::path settings_path() { return data_dir() / L"nexus-api-tool-settings.json"; }
+fs::path settings_path() { return data_dir() / "nexus-api-tool-settings.json"; }
 
 json load_settings() {
     std::error_code ec;
@@ -2257,17 +2150,17 @@ json load_settings() {
 }
 
 fs::path projects_root(const std::string& override_root) {
-    if (!override_root.empty()) return fs::absolute(fs::path(to_wide(override_root)));
+    if (!override_root.empty()) return fs::absolute(fs::u8path(override_root));
     json s = load_settings();
     if (!s.contains("projects_root") || !s["projects_root"].is_string() || s["projects_root"].get<std::string>().empty())
         fail("no projects folder is set. Set one with: nexus-api-tool settings --projects-root <folder> (or pass --root <folder>)");
-    return fs::path(to_wide(s["projects_root"].get<std::string>()));
+    return fs::u8path(s["projects_root"].get<std::string>());
 }
 
 json cmd_settings(const std::string& new_root) {
     json s = load_settings();
     if (!new_root.empty()) {
-        fs::path root = fs::absolute(fs::path(to_wide(new_root)));
+        fs::path root = fs::absolute(fs::u8path(new_root));
         std::error_code ec;
         fs::create_directories(root, ec);
         if (!fs::is_directory(root)) fail("cannot create the folder " + root.u8string());
@@ -2377,16 +2270,16 @@ std::string join_description(const std::vector<DescPart>& parts) {
 struct Project {
     fs::path root, dir;
     json page;
-    fs::path file(const std::string& name) const { return dir / to_wide(name); }
+    fs::path file(const std::string& name) const { return dir / fs::u8path(name); }
 };
 
-fs::path project_dir(const fs::path& root, const Target& t) { return root / to_wide(t.game) / to_wide(t.mod); }
+fs::path project_dir(const fs::path& root, const Target& t) { return root / fs::u8path(t.game) / fs::u8path(t.mod); }
 
 Project open_project(const std::string& override_root, const Target& t) {
     Project p;
     p.root = projects_root(override_root);
     p.dir = project_dir(p.root, t);
-    fs::path page = p.dir / L"page.json";
+    fs::path page = p.dir / "page.json";
     if (!fs::exists(page)) fail("no description project for mod " + t.mod + " (" + p.dir.u8string() + "). Start one with desc-init or desc-new");
     p.page = json::parse(read_file(page), nullptr, false);
     if (p.page.is_discarded() || !p.page.is_object()) fail(page.u8string() + " isn't valid JSON");
@@ -2394,7 +2287,7 @@ Project open_project(const std::string& override_root, const Target& t) {
     return p;
 }
 
-void save_page_json(const Project& p) { write_file(p.dir / L"page.json", p.page.dump(2) + "\n"); }
+void save_page_json(const Project& p) { write_file(p.dir / "page.json", p.page.dump(2) + "\n"); }
 
 std::string section_file_name(const std::string& id, const std::string& sub) {
     return id.empty() ? "preamble.bbcode" : sub.empty() ? id + ".bbcode" : id + "." + sub + ".bbcode";
@@ -2409,12 +2302,12 @@ struct Renderer {
 
     // The partial's text, or false when there is no such file (it is then listed in `missing`).
     bool partial(const std::string& name, std::string& text) {
-        std::vector<fs::path> where = {project.dir / L"partials"};
+        std::vector<fs::path> where = {project.dir / "partials"};
         if (project.page.contains("template") && project.page["template"].is_string())
-            where.push_back(project.root / L"templates" / to_wide(project.page["template"].get<std::string>()) / L"partials");
-        where.push_back(project.root / L"templates" / L"_shared");
+            where.push_back(project.root / "templates" / fs::u8path(project.page["template"].get<std::string>()) / "partials");
+        where.push_back(project.root / "templates" / "_shared");
         for (const auto& d : where) {
-            fs::path f = d / to_wide(name + ".bbcode");
+            fs::path f = d / fs::u8path(name + ".bbcode");
             if (fs::exists(f)) {
                 text = normalize_text(read_file(f));
                 return true;
@@ -2605,14 +2498,14 @@ void write_parts(Project& p, const std::vector<DescPart>& parts) {
 
 std::string live_description(const Target& t) { return normalize_text(clean_text(text_of(v3_mod(t), "description"))); }
 
-fs::path snapshot_path(const Project& p) { return p.dir / L".nat" / L"last_pushed.bbcode"; }
+fs::path snapshot_path(const Project& p) { return p.dir / ".nat" / "last_pushed.bbcode"; }
 
 json cmd_desc_init(const Target& t, const std::string& root_opt, const std::string& from_file, bool force) {
     Project p;
     p.root = projects_root(root_opt);
     p.dir = project_dir(p.root, t);
-    if (fs::exists(p.dir / L"page.json") && !force) fail(p.dir.u8string() + " already has a project (--force replaces it)");
-    std::string text = from_file.empty() ? live_description(t) : normalize_text(read_file(fs::path(to_wide(from_file))));
+    if (fs::exists(p.dir / "page.json") && !force) fail(p.dir.u8string() + " already has a project (--force replaces it)");
+    std::string text = from_file.empty() ? live_description(t) : normalize_text(read_file(fs::u8path(from_file)));
     std::vector<DescPart> parts = split_description(text);
     p.page = {{"mod_id", t.mod_id()}, {"game", t.game}, {"vars", json::object()},
               {"heading", {{"section", "[size=5][b]{{title}}[/b][/size]"}, {"subsection", "[size=4][b]{{title}}[/b][/size]"}}}};
@@ -2629,14 +2522,14 @@ json cmd_desc_init(const Target& t, const std::string& root_opt, const std::stri
 }
 
 json cmd_desc_templates(const std::string& root_opt) {
-    fs::path dir = projects_root(root_opt) / L"templates";
+    fs::path dir = projects_root(root_opt) / "templates";
     json list = json::array();
     std::error_code ec;
     if (fs::is_directory(dir, ec)) {
         for (const auto& e : fs::directory_iterator(dir)) {
-            if (!e.is_directory() || e.path().filename() == L"_shared") continue;
+            if (!e.is_directory() || e.path().filename() == "_shared") continue;
             json item = {{"name", e.path().filename().u8string()}};
-            fs::path page = e.path() / L"page.json";
+            fs::path page = e.path() / "page.json";
             if (fs::exists(page)) {
                 json j = json::parse(read_file(page), nullptr, false);
                 if (!j.is_discarded()) {
@@ -2658,12 +2551,12 @@ json cmd_desc_new(const Target& t, const std::string& root_opt, const std::strin
     Project p;
     p.root = projects_root(root_opt);
     p.dir = project_dir(p.root, t);
-    fs::path src = p.root / L"templates" / to_wide(name);
-    if (!fs::exists(src / L"page.json")) fail("no template " + name + " (" + src.u8string() + "); desc-templates lists them");
-    if (fs::exists(p.dir / L"page.json") && !force) fail(p.dir.u8string() + " already has a project (--force replaces it)");
+    fs::path src = p.root / "templates" / fs::u8path(name);
+    if (!fs::exists(src / "page.json")) fail("no template " + name + " (" + src.u8string() + "); desc-templates lists them");
+    if (fs::exists(p.dir / "page.json") && !force) fail(p.dir.u8string() + " already has a project (--force replaces it)");
     fs::create_directories(p.dir);
     fs::copy(src, p.dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
-    p.page = json::parse(read_file(p.dir / L"page.json"), nullptr, false);
+    p.page = json::parse(read_file(p.dir / "page.json"), nullptr, false);
     if (p.page.is_discarded()) fail("the template's page.json isn't valid JSON");
     p.page.erase("description");
     p.page["template"] = name;
@@ -2693,7 +2586,7 @@ json cmd_desc_new(const Target& t, const std::string& root_opt, const std::strin
 json cmd_desc_build(const Target& t, const std::string& root_opt, const std::string& out_file, bool allow_html) {
     Project p = open_project(root_opt, t);
     Built b = build_description(p, t, allow_html);
-    fs::path target = out_file.empty() ? p.dir / L"build" / L"description.bbcode" : fs::path(to_wide(out_file));
+    fs::path target = out_file.empty() ? p.dir / "build" / "description.bbcode" : fs::u8path(out_file);
     write_file(target, b.text + "\n");
     json out = t.header();
     out["built"] = fs::absolute(target).u8string();
@@ -2736,7 +2629,7 @@ json cmd_desc_set(const Target& t, const std::string& root_opt, const std::strin
         }
         fail("no part " + part + " in page.json; the parts are " + ids);
     }
-    std::string text = file.empty() ? text_opt : read_file(fs::path(to_wide(file)));
+    std::string text = file.empty() ? text_opt : read_file(fs::u8path(file));
     if (!valid_utf8(text)) fail("the new text isn't valid UTF-8");
     text = normalize_text(text) + "\n";
     write_file(p.file(target_file), text);
@@ -2783,7 +2676,7 @@ std::string escape_braces(std::string s) {
 // A folder that doesn't exist yet: <base>, else <base>-2, -3...
 fs::path new_folder(const fs::path& base) {
     fs::path p = base;
-    for (int n = 2; fs::exists(p); ++n) p = base.wstring() + L"-" + std::to_wstring(n);
+    for (int n = 2; fs::exists(p); ++n) p = fs::u8path(base.u8string() + "-" + std::to_string(n));
     fs::create_directories(p);
     return p;
 }
@@ -2877,10 +2770,10 @@ json cmd_desc_pull(const Target& t, const std::string& root_opt, bool write, boo
     out["written"] = written;
     out["dropped_from_page_json"] = diff["only_in_the_project"];
     if (!take.empty() || !diff["only_in_the_project"].empty()) {
-        fs::path backup = new_folder(p.dir / L"backups" / to_wide("pull-" + utc_stamp()));
-        fs::copy_file(p.dir / L"page.json", backup / L"page.json");
+        fs::path backup = new_folder(p.dir / "backups" / fs::u8path("pull-" + utc_stamp()));
+        fs::copy_file(p.dir / "page.json", backup / "page.json");
         for (const auto& w : writes)
-            if (fs::exists(p.file(w.first))) fs::copy_file(p.file(w.first), backup / to_wide(w.first));
+            if (fs::exists(p.file(w.first))) fs::copy_file(p.file(w.first), backup / fs::u8path(w.first));
         out["backup"] = fs::absolute(backup).u8string();
         for (const auto& w : writes) write_file(p.file(w.first), w.second);
         save_page_json(p);
@@ -2892,7 +2785,7 @@ json cmd_desc_pull(const Target& t, const std::string& root_opt, bool write, boo
 json cmd_desc_push(const Target& t, const std::string& root_opt, bool dry_run, bool force, bool allow_html) {
     Project p = open_project(root_opt, t);
     Built b = build_description(p, t, allow_html);
-    fs::path built = p.dir / L"build" / L"description.bbcode";
+    fs::path built = p.dir / "build" / "description.bbcode";
     write_file(built, b.text + "\n");
     std::string live = live_description(t);
     fs::path snap = snapshot_path(p);
@@ -2911,7 +2804,7 @@ json cmd_desc_push(const Target& t, const std::string& root_opt, bool dry_run, b
     // The snapshot is what the page holds after a push. It is written as soon as the PATCH is accepted, so a failed
     // read-back doesn't leave the project refusing every later push over the tool's own change.
     auto record = [&] { write_file(snap, b.text + "\n"); };
-    json result = cmd_set_desc(t, built.u8string(), (p.dir / L"backups").u8string(), dry_run, allow_html, record);
+    json result = cmd_set_desc(t, built.u8string(), (p.dir / "backups").u8string(), dry_run, allow_html, record);
     if (!dry_run) record();
     out["push"] = result;
     out["parts"] = parts_summary(b.parts);
@@ -2920,7 +2813,7 @@ json cmd_desc_push(const Target& t, const std::string& root_opt, bool dry_run, b
 }
 
 json cmd_desc_split(const std::string& file) {
-    std::vector<DescPart> parts = split_description(normalize_text(read_file(fs::path(to_wide(file)))));
+    std::vector<DescPart> parts = split_description(normalize_text(read_file(fs::u8path(file))));
     json a = json::array();
     for (const auto& p : parts) a.push_back({{"part", p.key()}, {"heading", p.heading}, {"chars", p.body.size()}});
     return {{"file", file}, {"parts", a}};
@@ -2967,14 +2860,7 @@ const std::vector<CommandSpec>& command_specs() {
     return specs;
 }
 
-std::string env_or_registry(const wchar_t* name) {
-    wchar_t buf[512];
-    DWORD n = GetEnvironmentVariableW(name, buf, 512);
-    if (n > 0 && n < 512) return to_utf8(buf);
-    DWORD size = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Environment", name, RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS) return to_utf8(buf);
-    return {};
-}
+std::string env_or_registry(const char* name) { return plat::user_env(name); }
 
 // A game's domain, from a domain or a Nexus game number.
 std::string resolve_game(const std::string& game, const char* where) {
@@ -3153,7 +3039,7 @@ json run_one(const CommandSpec& spec, const std::vector<std::string>& positional
 // The values on each line of a list file: (line number, values). Values are separated by spaces, tabs, commas,
 // semicolons or |; quotes are dropped (so a quoted CSV reads too); # starts a comment; empty lines are left out.
 std::vector<std::pair<int, std::vector<std::string>>> read_list(const std::string& list_file) {
-    std::string text = normalize_text(read_file(to_wide(list_file)));
+    std::string text = normalize_text(read_file(fs::u8path(list_file)));
     std::vector<std::pair<int, std::vector<std::string>>> items;
     int line_no = 0;
     size_t start = 0;
@@ -3334,7 +3220,7 @@ int run(const std::vector<std::string>& args) {
         }
     }
 
-    std::string game_text = has("--game") ? options["--game"] : env_or_registry(L"NEXUS_GAME_ID");
+    std::string game_text = has("--game") ? options["--game"] : env_or_registry("NEXUS_GAME_ID");
     const char* where = has("--game") ? "--game" : "NEXUS_GAME_ID";
     std::string game = game_text.empty() ? std::string(kDefaultGame) : resolve_game(game_text, where);
 
@@ -3356,11 +3242,13 @@ int run(const std::vector<std::string>& args) {
 
 }  // namespace
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
-    _setmode(_fileno(stdout), _O_BINARY);
-    SetConsoleOutputCP(CP_UTF8);
-    std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i) args.push_back(to_utf8(argv[i]));
+#else
+int main(int argc, char** argv) {
+#endif
+    plat::init_console();
+    std::vector<std::string> args = plat::utf8_args(argc, argv);
     try {
         return run(args);
     } catch (const RateLimited& e) {
